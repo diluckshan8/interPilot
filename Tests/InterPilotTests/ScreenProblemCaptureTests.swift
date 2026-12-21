@@ -289,4 +289,96 @@ struct ScreenProblemCaptureTests {
         #expect(spaced.contains("\n\n2. **Kafka ordering:**"))
         #expect(spaced.contains("\n\n3. **Locking:**"))
     }
+
+    @Test("Real Vision OCR extracts all 5 mixed-format questions from multi-question page")
+    func realVisionOCRAllFiveQuestions() throws {
+        let size = NSSize(width: 1100, height: 640)
+        let img = NSImage(size: size)
+        img.lockFocus()
+        NSColor.white.setFill()
+        NSRect(origin: .zero, size: size).fill()
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 16, weight: .regular),
+            .foregroundColor: NSColor.black
+        ]
+        let page = """
+        Top 20 Java & Spring Boot Interview Questions
+
+        1. What is the difference between @Component, @Service, and @Repository
+        in Spring Boot?
+
+        2. Explain the internal working of HashMap in Java 8
+
+        • Difference between fail-fast and fail-safe iterators
+
+        • How does Kafka maintain ordering across partitions
+
+        Comparable vs Comparator in Java
+        """
+        (page as NSString).draw(in: NSRect(x: 40, y: 30, width: 1000, height: 580), withAttributes: attrs)
+        img.unlockFocus()
+
+        let cgImage = try #require(img.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let analysis = try ScreenProblemExtractor.analyze(cgImage: cgImage, presetMode: .region)
+        #expect(analysis != nil)
+        guard let result = analysis else { return }
+
+        #expect(result.kind == .theory)
+        #expect(result.isMultiQuestion == true)
+        #expect(result.questionCount == 5)
+        #expect(result.badgeLabel == "Screen • 5 Qs")
+        #expect(!result.cleanedProblemText.lowercased().contains("top 20 java"))
+    }
+
+    @Test("Cross-capture deduplication skips already-answered questions and detects fully-answered screens")
+    func crossCaptureDeduplication() {
+        let initial = ScreenProblemAnalysis(
+            kind: .theory,
+            detectedLanguage: "theory",
+            badgeLabel: "Screen • 3 Qs",
+            headline: "1. What is Spring Boot?\n2. HashMap vs ConcurrentHashMap\n3. What is idempotency?",
+            cleanedProblemText: "1. What is Spring Boot?\n2. HashMap vs ConcurrentHashMap\n3. What is idempotency?",
+            memorySummaryText: "summary",
+            uniqueQuestions: [
+                "What is Spring Boot?",
+                "HashMap vs ConcurrentHashMap",
+                "What is idempotency?"
+            ]
+        )
+
+        let answeredNorms = [
+            ScreenProblemExtractor.canonicalQuestionNorm("What is Spring Boot?"),
+            ScreenProblemExtractor.canonicalQuestionNorm("HashMap vs ConcurrentHashMap")
+        ]
+
+        let partial = initial.filteringOutAnsweredQuestions(answeredNorms)
+        #expect(partial.skippedCount == 2)
+        #expect(partial.totalDetected == 3)
+        #expect(partial.filtered != nil)
+        #expect(partial.filtered?.questionCount == 1)
+        #expect(partial.filtered?.cleanedProblemText.contains("idempotency") == true)
+        #expect(partial.filtered?.cleanedProblemText.contains("Spring Boot") == false)
+
+        let allAnsweredNorms = answeredNorms + [ScreenProblemExtractor.canonicalQuestionNorm("What is idempotency?")]
+        let noneLeft = initial.filteringOutAnsweredQuestions(allAnsweredNorms)
+        #expect(noneLeft.filtered == nil)
+        #expect(noneLeft.skippedCount == 3)
+    }
+
+    @Test("AnswerHumanizer preserves prose inside markdown/text fences on theory answers")
+    func theoryPreservesMarkdownFenceProse() {
+        let wrapped = """
+        ```markdown
+        **Direct Answer:** Spring Boot auto-configures beans based on classpath dependencies.
+
+        **Complexity:**
+        - **Time Complexity:** `O(1)`
+        ```
+        """
+        let sanitized = AnswerHumanizer.humanizeScreenAnswer(wrapped, kind: .theory, isMultiQuestion: false)
+        #expect(!sanitized.contains("```"))
+        #expect(sanitized.contains("Spring Boot auto-configures beans"))
+        #expect(!sanitized.lowercased().contains("time complexity"))
+    }
 }

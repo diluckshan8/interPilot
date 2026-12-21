@@ -22,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWindow: NSWindow?
     private var statusBarController: StatusBarController?
     private let regionSelector = ScreenRegionSelectorController()
+    private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         SessionCacheCleaner.configureZeroDiskCaching()
@@ -39,16 +40,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !isTerminating else { return .terminateNow }
+        isTerminating = true
+        regionSelector.cancel()
+        GlobalHotkeyManager.shared.unregisterAll()
+        let coord = coordinator
+        Task { @MainActor in
+            await coord.shutdown()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         regionSelector.cancel()
         GlobalHotkeyManager.shared.unregisterAll()
-        let semaphore = DispatchSemaphore(value: 0)
-        let coord = coordinator
-        Task {
-            await coord.shutdown()
-            semaphore.signal()
-        }
-        _ = semaphore.wait(timeout: .now() + 2.5)
     }
 
     private func setupOverlayPanel() {

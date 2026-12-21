@@ -41,6 +41,7 @@ public actor LlamaServerManager {
     private var stdoutPipe: Pipe?
     private var stderrPipe: Pipe?
     private var recentLogs: String = ""
+    private var startupTask: Task<URL, Error>?
     public private(set) var boundPort: UInt16?
     public private(set) var isWarm: Bool = false
 
@@ -58,10 +59,37 @@ public actor LlamaServerManager {
         modelURL: URL? = ModelPaths.resolveQwenModel(),
         contextSize: Int = 4096
     ) async throws -> URL {
-        if let proc = process, proc.isRunning, let url = baseURL {
+        if let proc = process, proc.isRunning, isWarm, let url = baseURL {
             return url
         }
 
+        if let existingTask = startupTask {
+            return try await existingTask.value
+        }
+
+        let task = Task<URL, Error> { [self] in
+            try await self.launchAndWarm(
+                binaryURL: binaryURL,
+                modelURL: modelURL,
+                contextSize: contextSize
+            )
+        }
+        startupTask = task
+        do {
+            let url = try await task.value
+            startupTask = nil
+            return url
+        } catch {
+            startupTask = nil
+            throw error
+        }
+    }
+
+    private func launchAndWarm(
+        binaryURL: URL?,
+        modelURL: URL?,
+        contextSize: Int
+    ) async throws -> URL {
         stop()
 
         guard let binaryURL, FileManager.default.isExecutableFile(atPath: binaryURL.path) else {
@@ -70,6 +98,9 @@ public actor LlamaServerManager {
         guard let modelURL, FileManager.default.fileExists(atPath: modelURL.path) else {
             throw LlamaServerError.modelNotFound(ModelPaths.qwenModelFilename)
         }
+
+        // Sweep any orphaned llama-server instances from earlier abnormal exits so Metal memory stays bounded.
+        Self.sweepOrphanProcesses(matchingPath: binaryURL.path)
 
         let port = try Self.allocateEphemeralLoopbackPort()
         let proc = Process()
@@ -132,6 +163,8 @@ public actor LlamaServerManager {
     }
 
     public func stop() {
+        startupTask?.cancel()
+        startupTask = nil
         stdoutPipe?.fileHandleForReading.readabilityHandler = nil
         stderrPipe?.fileHandleForReading.readabilityHandler = nil
         stdoutPipe = nil
@@ -261,6 +294,17 @@ public actor LlamaServerManager {
         }
         guard nameResult == 0 else { throw LlamaServerError.ephemeralPortFailed }
         return UInt16(bigEndian: assigned.sin_port)
+    }
+
+    private static func sweepOrphanProcesses(matchingPath path: String) {
+        let pkill = Process()
+        pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        pkill.arguments = ["-f", path]
+        pkill.standardOutput = Pipe()
+        pkill.standardError = Pipe()
+        try? pkill.run()
+        pkill.waitUntilExit()
+        Thread.sleep(forTimeInterval: 0.15)
     }
 
     private static func installExitHooksIfNeeded() {

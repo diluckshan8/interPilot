@@ -53,9 +53,84 @@ public struct ScreenProblemAnalysis: Sendable, Equatable {
         self.memorySummaryText = memorySummaryText
         self.uniqueQuestions = uniqueQuestions
     }
+
+    /// Removes questions that were already answered in earlier captures of the same session.
+    /// Returns `nil` for `filtered` when every detected question on screen was already answered.
+    public func filteringOutAnsweredQuestions(
+        _ answeredNorms: [String]
+    ) -> (filtered: ScreenProblemAnalysis?, skippedCount: Int, totalDetected: Int) {
+        let candidates: [String] = uniqueQuestions.isEmpty ? [headline] : uniqueQuestions
+        let total = max(1, candidates.count)
+        guard !answeredNorms.isEmpty else {
+            return (self, 0, total)
+        }
+
+        let remaining = candidates.filter { question in
+            !ScreenProblemExtractor.isDuplicateQuestion(question, againstNormalized: answeredNorms)
+        }
+        let skipped = candidates.count - remaining.count
+
+        if remaining.isEmpty {
+            return (nil, total, total)
+        }
+        if skipped == 0 {
+            return (self, 0, total)
+        }
+
+        // Rebuild cleanly with only the new, unanswered questions re-numbered 1..K
+        let newText: String
+        let newHeadline: String
+        let newBadge: String
+
+        if remaining.count >= 2 {
+            newText = remaining.enumerated()
+                .map { "\($0.offset + 1). \($0.element)" }
+                .joined(separator: "\n")
+            newHeadline = remaining.enumerated()
+                .map { "\($0.offset + 1). \($0.element)" }
+                .joined(separator: "\n")
+            newBadge = "Screen • \(remaining.count) Qs"
+        } else {
+            newText = remaining[0]
+            newHeadline = remaining[0].count > 110 ? String(remaining[0].prefix(109)) + "…" : remaining[0]
+            switch kind {
+            case .sql: newBadge = "Screen • SQL"
+            case .coding: newBadge = "Screen • Code"
+            case .theory: newBadge = "Screen • Theory"
+            }
+        }
+
+        let (reclassifiedKind, reclassifiedLang) = ScreenProblemExtractor.classifyPublic(
+            text: newText,
+            uniqueQuestions: remaining
+        )
+        let summaryPrefix = remaining.count >= 2
+            ? "[Screen \(remaining.count) Qs - \(reclassifiedKind.rawValue)]"
+            : "[Screen \(reclassifiedKind.rawValue)]"
+        let singleLine = newText.replacingOccurrences(of: "\n", with: " ")
+        let clipped = singleLine.count > 380 ? String(singleLine.prefix(379)) + "…" : singleLine
+
+        let updated = ScreenProblemAnalysis(
+            kind: reclassifiedKind,
+            detectedLanguage: reclassifiedLang,
+            badgeLabel: newBadge,
+            headline: newHeadline,
+            cleanedProblemText: newText,
+            memorySummaryText: "\(summaryPrefix) \(clipped)",
+            uniqueQuestions: remaining
+        )
+        return (updated, skipped, total)
+    }
 }
 
 public enum ScreenProblemExtractor {
+    private struct AssembledRow {
+        let text: String
+        let minY: CGFloat
+        let maxY: CGFloat
+        let height: CGFloat
+    }
+
     private static let noiseTokens: Set<String> = [
         "run", "submit", "editorial", "solutions", "solution", "submissions",
         "discuss", "description", "auto", "saved", "testcase", "test result",
@@ -135,20 +210,41 @@ public enum ScreenProblemExtractor {
     private static let nonQuestionNumberPrefixes: Set<String> = [
         "example", "input", "output", "explanation", "constraint", "constraints",
         "step", "case", "note", "notes", "follow up", "followup", "table",
-        "sample", "hint", "test", "expected", "actual", "figure", "fig"
+        "sample", "hint", "test", "expected", "actual", "figure", "fig", "answer", "ans"
     ]
 
     private static let questionLeadVerbs: [String] = [
         "explain ", "describe ", "compare ", "differentiate ", "difference between ",
         "differences between ", "distinguish between ", "contrast ",
-        "what is ", "what are ", "what does ", "what happens ", "what will ",
+        "what is ", "what are ", "what does ", "what happens ", "what will ", "what's ",
         "how does ", "how do ", "how would ", "how can ", "how to ", "how is ", "how are ",
         "why is ", "why are ", "why does ", "why do ", "why would ", "why should ",
         "when should ", "when would ", "when is ", "when do ",
         "which ", "walk me through ", "list ", "name ", "define ",
         "write a ", "write an ", "write your ", "implement ", "design ", "find ", "calculate ",
-        "can we ", "can you ", "could you ", "is it ", "are there ", "does "
+        "can we ", "can you ", "could you ", "is it ", "are there ", "does ", "do you "
     ]
+
+    private static let trailingContinuationWords: Set<String> = [
+        "a", "an", "the", "of", "in", "on", "to", "for", "and", "or", "with", "between",
+        "from", "by", "as", "is", "are", "that", "which", "using", "about", "into", "over"
+    ]
+
+    private static let bulletChars: Set<Character> = [
+        "•", "●", "○", "▪", "▸", "►", "➤", "→", "·"
+    ]
+
+    // MARK: - Public API
+
+    public static func canonicalQuestionNorm(_ text: String) -> String {
+        QuestionDetector.normalize(stripLeadingListMarker(text))
+    }
+
+    public static func isDuplicateQuestion(_ candidateText: String, againstNormalized existingNorms: [String]) -> Bool {
+        let norm = canonicalQuestionNorm(candidateText)
+        guard !norm.isEmpty else { return false }
+        return existingNorms.contains { isSameQuestion(normA: $0, normB: norm) }
+    }
 
     public static func extractBoxes(from cgImage: CGImage) throws -> [ScreenTextBox] {
         let request = VNRecognizeTextRequest()
@@ -183,59 +279,69 @@ public enum ScreenProblemExtractor {
         // 1. Spatial filtering for macOS menu bar, Dock, browser tab/URL chrome, and narrow sidebars
         let spatiallyFiltered = filterSpatialChrome(boxes: boxes, presetMode: presetMode)
 
-        // 2. Lexical filtering for borders, URLs, menus, clock/battery, icon glyphs, and line numbers
+        // 2. Lexical filtering (keeps standalone digits until AFTER row assembly so "1" pairs with its question)
         let filteredBoxes = spatiallyFiltered.filter { box in
             !isBorderOrChromeArtifact(box.text) && !isLexicalChrome(box.text)
         }
         guard !filteredBoxes.isEmpty else { return nil }
 
-        let bodyBoxes = filteredBoxes.filter { $0.boundingBox.midY < 0.88 }
-        let orderedLines: [String]
+        // 3. Reconstruct reading order (including top heading + two-pane split when applicable)
+        let bodyBoxes = filteredBoxes.filter { $0.boundingBox.midY < 0.80 }
+        let topHeadingBoxes = filteredBoxes.filter { $0.boundingBox.midY >= 0.80 }
+        let orderedRows: [AssembledRow]
         if let splitX = detectTwoPaneSplitX(in: bodyBoxes) {
             let leftPane = bodyBoxes.filter { $0.boundingBox.midX < splitX }
             let rightPane = bodyBoxes.filter { $0.boundingBox.midX >= splitX }
-            orderedLines = assembleLines(leftPane) + assembleLines(rightPane)
+            orderedRows = assembleRows(topHeadingBoxes) + assembleRows(leftPane) + assembleRows(rightPane)
         } else {
-            orderedLines = assembleLines(filteredBoxes)
+            orderedRows = assembleRows(filteredBoxes)
         }
 
-        let rawCleanedLines = orderedLines
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && !isNoiseLine($0) && !isLexicalChrome($0) }
+        // Now drop noise lines (including standalone bare 1-3 digit IDE gutter line numbers)
+        let rawCleanedRows = orderedRows.filter { row in
+            let t = row.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !t.isEmpty && !isNoiseLine(t) && !isLexicalChrome(t)
+        }
 
-        // 3. Drop repeated single-line headings (e.g. title duplicated in breadcrumb/header and body)
-        let cleanedLines = deduplicateRepeatedLines(rawCleanedLines)
-        guard !cleanedLines.isEmpty else { return nil }
+        // 4. Drop repeated single-line headings
+        let cleanedRows = deduplicateRepeatedRows(rawCleanedRows)
+        guard !cleanedRows.isEmpty else { return nil }
 
+        let cleanedLines = cleanedRows.map(\.text)
         let joinedFull = cleanedLines.joined(separator: "\n")
         guard joinedFull.count >= 12 else { return nil }
 
-        // 4. Segment & deduplicate distinct questions on the screen
-        let uniqueQuestions = extractUniqueQuestions(from: cleanedLines)
+        // 5. Extract & deduplicate distinct questions using markers + visual paragraph gaps
+        let rawQuestions = extractUniqueQuestions(from: cleanedRows)
 
         let rawTextForClassify = joinedFull.count > 3400
             ? String(joinedFull.prefix(3400))
             : joinedFull
-        let (kind, language) = classify(text: rawTextForClassify, uniqueQuestions: uniqueQuestions)
+        let (kind, language) = classify(text: rawTextForClassify, uniqueQuestions: rawQuestions)
 
-        // For multi-question screens without schema/code implementation blocks, pass the clean deduplicated
-        // numbered list so the LLM answers every unique question exactly once with clean numbering.
+        // Keep single coding/SQL implementation problems intact unless 2+ explicit questions appear
+        let hasMultipleExplicitQuestions = rawQuestions.count >= 2 && (
+            kind == .theory || rawQuestions.filter { $0.contains("?") }.count >= 2
+        )
+        let effectiveQuestions = hasMultipleExplicitQuestions
+            ? rawQuestions
+            : (kind == .theory ? rawQuestions : [])
+
         let problemText: String
-        if uniqueQuestions.count >= 2 && kind == .theory {
-            let numbered = uniqueQuestions.enumerated()
+        if effectiveQuestions.count >= 2 && kind == .theory {
+            let numbered = effectiveQuestions.enumerated()
                 .map { "\($0.offset + 1). \($0.element)" }
                 .joined(separator: "\n")
             problemText = numbered.count > 3400 ? String(numbered.prefix(3400)) : numbered
-        } else if uniqueQuestions.count >= 2 {
-            // Preserve schema/code context lines while removing duplicate question repeats
-            let numbered = uniqueQuestions.enumerated()
+        } else if effectiveQuestions.count >= 2 {
+            let numbered = effectiveQuestions.enumerated()
                 .map { "\($0.offset + 1). \($0.element)" }
                 .joined(separator: "\n")
             let contextLines = cleanedLines.filter { line in
-                let stripped = stripLeadingQuestionNumber(line)
+                let stripped = stripLeadingListMarker(line)
                 guard !stripped.isEmpty else { return false }
                 let norm = QuestionDetector.normalize(stripped)
-                return !uniqueQuestions.contains { q in
+                return !effectiveQuestions.contains { q in
                     let qNorm = QuestionDetector.normalize(q)
                     return isSameQuestion(normA: norm, normB: qNorm) || qNorm.contains(norm)
                 }
@@ -249,8 +355,8 @@ public enum ScreenProblemExtractor {
         }
 
         let badgeLabel: String
-        if uniqueQuestions.count >= 2 {
-            badgeLabel = "Screen • \(uniqueQuestions.count) Qs"
+        if effectiveQuestions.count >= 2 {
+            badgeLabel = "Screen • \(effectiveQuestions.count) Qs"
         } else {
             switch kind {
             case .sql: badgeLabel = "Screen • SQL"
@@ -260,10 +366,14 @@ public enum ScreenProblemExtractor {
         }
 
         let headline: String
-        if uniqueQuestions.count >= 2 {
-            let first = uniqueQuestions[0]
-            let clippedFirst = first.count > 68 ? String(first.prefix(67)) + "…" : first
-            headline = "\(uniqueQuestions.count) Questions: \(clippedFirst)"
+        if effectiveQuestions.count >= 2 {
+            headline = effectiveQuestions.enumerated()
+                .prefix(6)
+                .map { idx, q in
+                    let short = q.count > 88 ? String(q.prefix(87)) + "…" : q
+                    return "\(idx + 1). \(short)"
+                }
+                .joined(separator: "\n")
         } else {
             headline = buildHeadline(from: cleanedLines, kind: kind)
         }
@@ -273,7 +383,7 @@ public enum ScreenProblemExtractor {
             text: problemText,
             kind: kind,
             language: language,
-            questionCount: uniqueQuestions.count
+            questionCount: effectiveQuestions.count
         )
 
         return ScreenProblemAnalysis(
@@ -283,7 +393,7 @@ public enum ScreenProblemExtractor {
             headline: headline,
             cleanedProblemText: problemText,
             memorySummaryText: memorySummary,
-            uniqueQuestions: uniqueQuestions
+            uniqueQuestions: effectiveQuestions
         )
     }
 
@@ -298,7 +408,6 @@ public enum ScreenProblemExtractor {
         var remaining = boxes
 
         if presetMode == .display {
-            // macOS system menu bar & bottom Dock strip
             remaining = remaining.filter { box in
                 if box.boundingBox.midY >= 0.960 {
                     return false
@@ -313,7 +422,6 @@ public enum ScreenProblemExtractor {
             }
         }
 
-        // Top browser chrome band (tab strip, omnibox/URL bar, bookmarks bar)
         if presetMode == .display || presetMode == .window {
             let topBandCutoff: CGFloat = presetMode == .display ? 0.855 : 0.885
             let topBoxes = remaining.filter { $0.boundingBox.midY >= topBandCutoff }
@@ -322,23 +430,38 @@ public enum ScreenProblemExtractor {
 
             var keptTop: [ScreenTextBox] = []
             for row in topRows {
-                let rowText = row.sorted { $0.boundingBox.minX < $1.boundingBox.minX }
-                    .map(\.text)
-                    .joined(separator: " ")
+                let ordered = row.sorted { $0.boundingBox.minX < $1.boundingBox.minX }
+                let rowText = ordered.map(\.text).joined(separator: " ")
                 let lowerRow = rowText.lowercased()
+
+                let isQuestionRow = hasLeadingListMarker(rowText)
+                    || lowerRow.contains("?")
+                    || questionLeadVerbs.contains { lowerRow.hasPrefix($0) }
+
                 let isBrowserSuffix = lowerRow.contains("- google chrome")
                     || lowerRow.contains("- safari")
                     || lowerRow.contains("- arc")
                     || lowerRow.contains("- firefox")
                     || lowerRow.contains("- microsoft edge")
                     || lowerRow.contains("- brave")
-                let isMultiChipBar = row.count >= 3
-                    && row.allSatisfy { !$0.text.contains("?") && $0.text.split(separator: " ").count <= 4 }
-                let hasTabCloseGlyph = row.contains { $0.text == "×" || $0.text == "+" || $0.text == "x" } && row.count >= 2
+
+                var gapCount = 0
+                for i in 1..<ordered.count {
+                    if ordered[i].boundingBox.minX - ordered[i - 1].boundingBox.maxX > 0.025 {
+                        gapCount += 1
+                    }
+                }
+                let isMultiChipBar = !isQuestionRow
+                    && ordered.count >= 3
+                    && gapCount >= 2
+                    && ordered.allSatisfy { !$0.text.contains("?") && $0.text.split(separator: " ").count <= 4 }
+                let hasTabCloseGlyph = !isQuestionRow
+                    && ordered.contains { $0.text == "×" || $0.text == "+" }
+                    && ordered.count >= 2
                 let isTopChrome = isBrowserSuffix || isMultiChipBar || hasTabCloseGlyph || isLexicalChrome(rowText)
 
                 if !isTopChrome {
-                    keptTop.append(contentsOf: row)
+                    keptTop.append(contentsOf: ordered)
                 }
             }
             remaining = keptTop + bodyBoxes
@@ -389,7 +512,6 @@ public enum ScreenProblemExtractor {
             let right = boxes.filter { $0.boundingBox.minX >= x - 0.01 }
             guard left.count >= 3, right.count >= 2 else { continue }
 
-            // Guard against treating a 2-column SQL schema table (Column | Type) as two IDE panes.
             let leftProseCount = left.filter { box in
                 box.boundingBox.width > 0.18 || box.text.split(separator: " ").count >= 3
             }.count
@@ -441,19 +563,37 @@ public enum ScreenProblemExtractor {
         return rows
     }
 
-    private static func assembleLines(_ boxes: [ScreenTextBox]) -> [String] {
+    private static func assembleRows(_ boxes: [ScreenTextBox]) -> [AssembledRow] {
         groupIntoRows(boxes).map { row in
             let ordered = row.sorted { $0.boundingBox.minX < $1.boundingBox.minX }
             var line = ""
             for (index, item) in ordered.enumerated() {
                 if index > 0 {
+                    let prevText = ordered[index - 1].text.trimmingCharacters(in: .whitespaces)
                     let gap = item.boundingBox.minX - ordered[index - 1].boundingBox.maxX
-                    line += gap > 0.025 ? " | " : " "
+                    let prevIsMarker = index == 1 && isStandaloneListMarker(prevText)
+                    if prevIsMarker || gap <= 0.025 {
+                        line += " "
+                    } else {
+                        line += " | "
+                    }
                 }
                 line += item.text
             }
-            return line
+            let minY = ordered.map(\.boundingBox.minY).min() ?? 0
+            let maxY = ordered.map(\.boundingBox.maxY).max() ?? 0
+            let avgH = ordered.map(\.boundingBox.height).reduce(0, +) / CGFloat(ordered.count)
+            return AssembledRow(text: line, minY: minY, maxY: maxY, height: max(0.012, avgH))
         }
+    }
+
+    private static func isStandaloneListMarker(_ token: String) -> Bool {
+        let t = token.trimmingCharacters(in: .whitespaces)
+        if t.count == 1, let first = t.first, bulletChars.contains(first) || first == "-" || first == "*" {
+            return true
+        }
+        let pattern = #"^(?:(?:question|que|q)\s*\.?\s*\d{0,2}\s*[:.)\-]?|\(?\[?\d{1,2}\]?\)?[:.)\-]?)$"#
+        return t.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     // MARK: - Noise & Chrome Filtering
@@ -462,26 +602,22 @@ public enum ScreenProblemExtractor {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return true }
 
-        // Single-character icon glyph / symbol artifacts (keep digits/letters? only drop punctuation/symbols)
-        if trimmed.count == 1 {
-            let scalar = trimmed.unicodeScalars.first!
-            if !CharacterSet.alphanumerics.contains(scalar) {
+        if trimmed.count == 1, let ch = trimmed.first {
+            // Preserve bullet markers so multi-question bullet lists pair with their text on the same row
+            if bulletChars.contains(ch) || ch == "-" || ch == "*" {
+                return false
+            }
+            if let scalar = trimmed.unicodeScalars.first, !CharacterSet.alphanumerics.contains(scalar) {
                 return true
             }
-            // Single stray lowercase/uppercase UI icons like "Q", "×", "≡"
             if trimmed == "×" || trimmed == "≡" || trimmed == "☰" || trimmed == "⋮" || trimmed == "⋯" {
                 return true
             }
         }
 
-        // Pure ASCII table/box border lines (e.g. "+---+---+", "|", "---")
-        let borderChars = CharacterSet(charactersIn: "+-_|=—–·•▪▸▾►‹›«»←→↑↓⌘⇧⌥⌃ ")
-        if trimmed.unicodeScalars.allSatisfy({ borderChars.contains($0) }) {
-            return true
-        }
-
-        // Bare 1-3 digit IDE gutter line numbers (e.g. "1", "12", "104")
-        if trimmed.range(of: #"^\d{1,3}$"#, options: .regularExpression) != nil {
+        // Preserve pure bullet markers before row assembly
+        let pureBorder = CharacterSet(charactersIn: "+-_|=—–·‹›«»←→↑↓⌘⇧⌥⌃ ")
+        if trimmed.unicodeScalars.allSatisfy({ pureBorder.contains($0) }) {
             return true
         }
 
@@ -498,7 +634,11 @@ public enum ScreenProblemExtractor {
         guard !trimmed.isEmpty else { return true }
         let lower = trimmed.lowercased()
 
-        // URLs & domain-header lines
+        // Allow standalone list markers through pre-assembly lexical checks
+        if trimmed.count == 1, let ch = trimmed.first, bulletChars.contains(ch) || ch == "-" || ch == "*" {
+            return false
+        }
+
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("www.") || lower.hasPrefix("chrome://") {
             return true
         }
@@ -506,7 +646,6 @@ public enum ScreenProblemExtractor {
             return true
         }
 
-        // macOS clock / date / battery status lines (e.g., "Mon Dec 22 12:00 AM", "98%", "2:15 / 14:30")
         if lower.range(of: #"^(mon|tue|wed|thu|fri|sat|sun)\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2}"#, options: .regularExpression) != nil {
             return true
         }
@@ -517,14 +656,12 @@ public enum ScreenProblemExtractor {
             return true
         }
 
-        // Explicit browser / video-call / cookie / quiz chrome phrases
         for phrase in chromePhrases where lower.contains(phrase) {
             if !lower.contains("?") || trimmed.split(separator: " ").count <= 8 {
                 return true
             }
         }
 
-        // macOS / app menu bar sequences (e.g. " Chrome File Edit View History Bookmarks Profiles Tab Window Help")
         let words = QuestionDetector.normalize(trimmed).split(separator: " ").map(String.init)
         if !words.isEmpty && words.count <= 16 && !trimmed.contains("?") {
             let menuHits = words.filter { menuBarTokens.contains($0) }.count
@@ -536,7 +673,6 @@ public enum ScreenProblemExtractor {
             }
         }
 
-        // Breadcrumbs like "Home > Java > Collections"
         if trimmed.components(separatedBy: " > ").count >= 3 && !trimmed.contains("?") {
             return true
         }
@@ -556,6 +692,14 @@ public enum ScreenProblemExtractor {
     private static func isNoiseLine(_ line: String) -> Bool {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return true }
+        // Post-assembly drop of bare 1-3 digit IDE gutter line numbers that didn't pair with question text
+        if trimmed.range(of: #"^\d{1,3}$"#, options: .regularExpression) != nil {
+            return true
+        }
+        // Standalone punctuation/bullet line with no content
+        if trimmed.count == 1, let scalar = trimmed.unicodeScalars.first, !CharacterSet.alphanumerics.contains(scalar) {
+            return true
+        }
         let lower = trimmed.lowercased()
         if noiseTokens.contains(lower) {
             return true
@@ -567,23 +711,23 @@ public enum ScreenProblemExtractor {
         return false
     }
 
-    // MARK: - Line & Question Deduplication
+    // MARK: - Line & Multi-Question Segmentation + Deduplication
 
-    private static func deduplicateRepeatedLines(_ lines: [String]) -> [String] {
-        var result: [String] = []
-        var seenShortNorms: [String] = []
+    private static func deduplicateRepeatedRows(_ rows: [AssembledRow]) -> [AssembledRow] {
+        var result: [AssembledRow] = []
+        var seenNorms: [String] = []
 
-        for line in lines {
-            let norm = QuestionDetector.normalize(stripLeadingQuestionNumber(line))
+        for row in rows {
+            let norm = QuestionDetector.normalize(stripLeadingListMarker(row.text))
             guard !norm.isEmpty else { continue }
 
             // Preserve short table/schema rows (e.g. "id | int", "salary | int") which can repeat across tables
-            if norm.split(separator: " ").count <= 2 && line.contains(" | ") {
-                result.append(line)
+            if norm.split(separator: " ").count <= 2 && row.text.contains(" | ") {
+                result.append(row)
                 continue
             }
 
-            let isDup = seenShortNorms.contains { existing in
+            let isDup = seenNorms.contains { existing in
                 if existing == norm { return true }
                 if norm.count >= 18 && existing.count >= 18 {
                     return QuestionDetector.normalizedSimilarity(existing, norm) >= 0.86
@@ -591,47 +735,82 @@ public enum ScreenProblemExtractor {
                 return false
             }
             if !isDup {
-                result.append(line)
-                seenShortNorms.append(norm)
+                result.append(row)
+                seenNorms.append(norm)
             }
         }
         return result
     }
 
-    private static func extractUniqueQuestions(from lines: [String]) -> [String] {
+    private static func extractUniqueQuestions(from rows: [AssembledRow]) -> [String] {
         var candidates: [String] = []
         var currentBuffer = ""
+        var prevRow: AssembledRow?
 
         func flushBuffer() {
-            let cleaned = stripLeadingQuestionNumber(currentBuffer)
+            let cleaned = stripLeadingListMarker(currentBuffer)
                 .replacingOccurrences(of: " | ", with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if cleaned.count >= 10 {
+            if cleaned.count >= 10 && !isPageCollectionTitle(cleaned) && !isAnswerParagraphPrefix(cleaned) {
                 candidates.append(cleaned)
             }
             currentBuffer = ""
         }
 
-        for rawLine in lines {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        for row in rows {
+            let line = row.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty else { continue }
 
-            if let numberedBody = extractNumberedQuestionBody(from: line) {
+            let lower = line.lowercased()
+            if isPageCollectionTitle(line) {
                 flushBuffer()
-                currentBuffer = numberedBody
-                if numberedBody.contains("?") && numberedBody.count >= 18 {
-                    flushBuffer()
-                }
+                prevRow = row
+                continue
+            }
+            if isAnswerParagraphPrefix(line) {
+                flushBuffer()
+                prevRow = row
                 continue
             }
 
-            let lower = line.lowercased()
+            let verticalGap: CGFloat
+            if let prev = prevRow {
+                verticalGap = prev.minY - row.maxY
+            } else {
+                verticalGap = 0
+            }
+            let avgH = prevRow.map { ($0.height + row.height) / 2 } ?? row.height
+            let hasParagraphGap = prevRow != nil && verticalGap > max(avgH * 0.65, 0.013)
+
+            // 1. Explicit numbered / labeled / bulleted question marker
+            if let markedBody = extractMarkedQuestionBody(from: line) {
+                flushBuffer()
+                currentBuffer = markedBody
+                if markedBody.contains("?") && markedBody.count >= 18 {
+                    flushBuffer()
+                }
+                prevRow = row
+                continue
+            }
+
             let startsWithQuestionVerb = questionLeadVerbs.contains { lower.hasPrefix($0) }
+            let isComparisonTopic = isComparisonLine(lower)
             let endsWithQuestionMark = line.hasSuffix("?") || line.contains("?")
+            let startsLowercase = line.first?.isLowercase ?? false
+            let prevEndsWithContinuation = lastWordIsContinuation(in: currentBuffer)
 
             if !currentBuffer.isEmpty {
-                let bufLooksFinished = currentBuffer.hasSuffix("?") || currentBuffer.hasSuffix(".") || currentBuffer.hasSuffix(":")
-                if startsWithQuestionVerb && bufLooksFinished {
+                let startsNewItem = startsWithQuestionVerb
+                    || isComparisonTopic
+                    || (hasParagraphGap && !startsLowercase && !prevEndsWithContinuation)
+
+                let bufLooksComplete = currentBuffer.hasSuffix("?")
+                    || currentBuffer.hasSuffix(".")
+                    || currentBuffer.hasSuffix(":")
+                    || hasParagraphGap
+                    || isComparisonLine(currentBuffer.lowercased())
+
+                if startsNewItem && bufLooksComplete {
                     flushBuffer()
                     currentBuffer = line
                     if endsWithQuestionMark {
@@ -643,23 +822,26 @@ public enum ScreenProblemExtractor {
                         flushBuffer()
                     }
                 }
-            } else if startsWithQuestionVerb || (endsWithQuestionMark && line.split(separator: " ").count >= 3) {
+            } else if startsWithQuestionVerb || isComparisonTopic || (endsWithQuestionMark && line.split(separator: " ").count >= 3) {
                 currentBuffer = line
                 if endsWithQuestionMark {
                     flushBuffer()
                 }
+            } else if hasParagraphGap && line.split(separator: " ").count >= 4 {
+                // Standalone prompt paragraph separated by whitespace (likely an unpunctuated question item)
+                currentBuffer = line
             }
+
+            prevRow = row
         }
         flushBuffer()
 
-        // Split any single buffer that accidentally packed two "?" questions back-to-back
         var splitCandidates: [String] = []
         for cand in candidates {
-            let parts = splitMultipleInlineQuestions(cand)
-            splitCandidates.append(contentsOf: parts)
+            splitCandidates.append(contentsOf: splitMultipleInlineQuestions(cand))
         }
 
-        // Deduplicate on-screen questions (keep the fuller wording when one is a shorter header repeat)
+        // Deduplicate within the screen (keep the fuller wording if one is a short header repeat)
         var unique: [String] = []
         var uniqueNorms: [String] = []
         for cand in splitCandidates {
@@ -680,44 +862,96 @@ public enum ScreenProblemExtractor {
         return unique
     }
 
-    private static func extractNumberedQuestionBody(from line: String) -> String? {
-        // Matches: "1. ...", "2) ...", "Q1: ...", "Q2. ...", "Question 3: ..."
-        let pattern = #"^(?:(?:question|q)\s*(\d{1,2})\s*[:.)\-]|(\d{1,2})\s*[:.)])\s+(.+)$"#
+    private static func hasLeadingListMarker(_ line: String) -> Bool {
+        extractMarkedQuestionBody(from: line) != nil
+    }
+
+    private static func extractMarkedQuestionBody(from line: String) -> String? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // A. Bullet markers: "• ...", "● ...", "- ...", "* ...", "➤ ...", "→ ..."
+        if let first = trimmed.first, bulletChars.contains(first) || first == "-" || first == "*" {
+            let rest = trimmed.dropFirst().trimmingCharacters(in: .whitespaces)
+            // Guard against SQL comment "-- ..."
+            if first == "-" && rest.hasPrefix("-") { return nil }
+            if rest.count >= 10 && rest.split(separator: " ").count >= 3 {
+                let lowerRest = rest.lowercased()
+                if !nonQuestionNumberPrefixes.contains(where: { lowerRest.hasPrefix($0 + ":") || lowerRest.hasPrefix($0 + " ") }) {
+                    return rest
+                }
+            }
+        }
+
+        // B. Numbered / Q-labeled markers: "1. ...", "2) ...", "(1) ...", "[1] ...", "1 - ...", "Q1: ...", "Q.1 ...", "Q: ...", "Que 1: ...", "Question 1: ..."
+        let pattern = #"^(?:(?:question|que|q)\s*\.?\s*\d{0,2}\s*[:.)\-]|\(?\[?\d{1,2}\]?\)?\s*[:.)\-]|\d{1,2})\s+(.+)$"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
             return nil
         }
-        let ns = line as NSString
-        guard let match = regex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)),
-              match.range(at: 3).location != NSNotFound else {
+        let ns = trimmed as NSString
+        guard let match = regex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)),
+              match.range(at: 1).location != NSNotFound else {
             return nil
         }
-        let body = ns.substring(with: match.range(at: 3)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
         guard body.count >= 8 else { return nil }
 
-        // Exclude LeetCode numbered problem titles like "185. Department Top Three Salaries" if only a short title
-        // unless it looks like a real question, and exclude "Example 1:" etc.
         let lowerBody = body.lowercased()
-        for prefix in nonQuestionNumberPrefixes where lowerBody.hasPrefix(prefix) {
+        for prefix in nonQuestionNumberPrefixes where lowerBody.hasPrefix(prefix + ":") || lowerBody.hasPrefix(prefix + " ") {
             return nil
         }
         let startsWithVerb = questionLeadVerbs.contains { lowerBody.hasPrefix($0) }
-        if !body.contains("?") && !startsWithVerb {
-            // Only treat as a numbered question if it reads like a substantive prompt (5+ words)
-            if body.split(separator: " ").count < 5 {
+        if !body.contains("?") && !startsWithVerb && !isComparisonLine(lowerBody) {
+            if body.split(separator: " ").count < 4 {
                 return nil
             }
         }
         return body
     }
 
-    private static func stripLeadingQuestionNumber(_ text: String) -> String {
-        let pattern = #"^(?:(?:question|q)\s*\d{1,2}\s*[:.)\-]|\d{1,2}\s*[:.)])\s+"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func stripLeadingListMarker(_ text: String) -> String {
+        var working = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let first = working.first, bulletChars.contains(first) || first == "-" || first == "*" {
+            working = working.dropFirst().trimmingCharacters(in: .whitespaces)
         }
-        let range = NSRange(location: 0, length: (text as NSString).length)
-        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+        let pattern = #"^(?:(?:question|que|q)\s*\.?\s*\d{0,2}\s*[:.)\-]|\(?\[?\d{1,2}\]?\)?\s*[:.)\-])\s+"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return working
+        }
+        let range = NSRange(location: 0, length: (working as NSString).length)
+        return regex.stringByReplacingMatches(in: working, range: range, withTemplate: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func isPageCollectionTitle(_ line: String) -> Bool {
+        let lower = line.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if lower.contains("?") { return false }
+        let titlePatterns = [
+            #"^(top|best|most asked|\d+)\s+\d*\s*.*interview questions"#,
+            #"interview questions(\s+and\s+answers|\s+for\s+.*)?$"#,
+            #"^(practice|common|frequently asked|faq)\s+(interview\s+)?questions"#
+        ]
+        return titlePatterns.contains { lower.range(of: $0, options: .regularExpression) != nil }
+    }
+
+    private static func isAnswerParagraphPrefix(_ line: String) -> Bool {
+        let lower = line.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        return lower.hasPrefix("answer:") || lower.hasPrefix("ans:") || lower.hasPrefix("solution:")
+    }
+
+    private static func isComparisonLine(_ lower: String) -> Bool {
+        guard lower.contains(" vs ") || lower.contains(" vs. ") || lower.contains(" versus ") else {
+            return false
+        }
+        let words = lower.split(separator: " ")
+        return words.count >= 3 && words.count <= 14
+    }
+
+    private static func lastWordIsContinuation(in text: String) -> Bool {
+        guard let last = QuestionDetector.normalize(text).split(separator: " ").last else {
+            return false
+        }
+        return trailingContinuationWords.contains(String(last))
     }
 
     private static func splitMultipleInlineQuestions(_ text: String) -> [String] {
@@ -748,8 +982,7 @@ public enum ScreenProblemExtractor {
         if QuestionDetector.normalizedSimilarity(normA, normB) >= 0.82 {
             return true
         }
-        let dice = contentTokenDice(normA, normB)
-        return dice >= 0.85
+        return contentTokenDice(normA, normB) >= 0.85
     }
 
     private static func contentTokenDice(_ a: String, _ b: String) -> Double {
@@ -767,10 +1000,13 @@ public enum ScreenProblemExtractor {
 
     // MARK: - 3-Way Classification (Theory / Coding / SQL) & Summaries
 
+    fileprivate static func classifyPublic(text: String, uniqueQuestions: [String]) -> (ScreenProblemKind, String) {
+        classify(text: text, uniqueQuestions: uniqueQuestions)
+    }
+
     private static func classify(text: String, uniqueQuestions: [String]) -> (ScreenProblemKind, String) {
         let lower = text.lowercased()
 
-        // Concrete SQL implementation / schema markers (NOT conceptual SQL theory terms like "JOIN" or "WHERE")
         var sqlImplScore = 0
         let sqlMarkers: [(String, Int)] = [
             ("table:", 5),
@@ -801,7 +1037,6 @@ public enum ScreenProblemExtractor {
             sqlImplScore += 5
         }
 
-        // Concrete Coding / Algorithm / Starter-Code markers
         var codeImplScore = 0
         let codeMarkers: [(String, Int)] = [
             ("class solution", 7),
@@ -864,7 +1099,6 @@ public enum ScreenProblemExtractor {
             return (.coding, language)
         }
 
-        // Conceptual / architectural / comparison / general interview questions -> Theory (no code, no complexity)
         return (.theory, "theory")
     }
 

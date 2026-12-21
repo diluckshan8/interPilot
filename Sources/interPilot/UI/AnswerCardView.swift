@@ -24,7 +24,7 @@ public struct AnswerCardView: View {
                 Text(card.question)
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(.white.opacity(0.88))
-                    .lineLimit(2)
+                    .lineLimit(card.isMultiScreenQuestion ? 6 : 2)
 
                 Spacer()
 
@@ -79,9 +79,11 @@ public struct AnswerCardView: View {
                         .scaleEffect(0.55)
                         .frame(width: 14, height: 14)
                     Text(
-                        card.screenCaptureBadge != nil
-                            ? "Reading screen problem…"
-                            : (card.addedFactsCount > 0 ? "Reloading full answer with added facts…" : "Thinking…")
+                        card.isMultiScreenQuestion
+                            ? "Answering \(card.questionParts.count) questions…"
+                            : (card.screenCaptureBadge != nil
+                                ? "Reading screen problem…"
+                                : (card.addedFactsCount > 0 ? "Reloading full answer with added facts…" : "Thinking…"))
                     )
                         .font(.system(size: 11.5))
                         .foregroundColor(.white.opacity(0.55))

@@ -95,19 +95,27 @@ public enum AnswerHumanizer {
     }
 
     /// Strips any fenced code blocks and Time/Space Complexity lines on theory answers.
+    /// Keeps prose lines wrapped in ```markdown / ```text fences, and falls back to unwrapped
+    /// non-complexity text if stripping code blocks would otherwise leave a blank answer.
     private static func stripCodeFencesAndComplexity(_ input: String) -> String {
         let lines = input.components(separatedBy: .newlines)
         var kept: [String] = []
+        var fallbackUnwrapped: [String] = []
         var inCodeBlock = false
+        var insideProseFence = false
         var skippingComplexityBlock = false
 
         for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("```") {
-                inCodeBlock.toggle()
-                continue
-            }
-            if inCodeBlock {
+                if !inCodeBlock {
+                    let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces).lowercased()
+                    insideProseFence = (lang == "markdown" || lang == "md" || lang == "text" || lang == "plaintext")
+                    inCodeBlock = true
+                } else {
+                    inCodeBlock = false
+                    insideProseFence = false
+                }
                 continue
             }
 
@@ -136,10 +144,18 @@ public enum AnswerHumanizer {
                 skippingComplexityBlock = false
             }
 
+            fallbackUnwrapped.append(line)
+            if inCodeBlock && !insideProseFence {
+                continue
+            }
             kept.append(line)
         }
 
-        return collapseExtraBlankLines(kept).joined(separator: "\n")
+        let cleaned = collapseExtraBlankLines(kept).joined(separator: "\n")
+        if cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return collapseExtraBlankLines(fallbackUnwrapped).joined(separator: "\n")
+        }
+        return cleaned
     }
 
     /// Inserts a blank line before top-level numbered items (`2. `, `3. `, ...) outside fenced code blocks.

@@ -110,6 +110,8 @@ public final class InterviewSessionCoordinator: ObservableObject {
     private var lastInterviewerSegmentAt: Date = .distantPast
     private var lastInterviewerRawText: String = ""
     private var recentSystemTranscripts: [(normalized: String, timestamp: Date)] = []
+    private var answeredScreenQuestions: [(question: String, normalized: String, timestamp: Date)] = []
+    private var pendingAnsweredQuestionsByCard: [UUID: [String]] = [:]
     private var backgroundPruneTask: Task<Void, Never>?
 
     @Published public var isListening = false
@@ -206,6 +208,11 @@ public final class InterviewSessionCoordinator: ObservableObject {
         }
 
         recentSystemTranscripts.removeAll { now.timeIntervalSince($0.timestamp) > 6.0 }
+        let beforeScreenAnswered = answeredScreenQuestions.count
+        answeredScreenQuestions.removeAll { now.timeIntervalSince($0.timestamp) > maxAgeSeconds }
+        if answeredScreenQuestions.count != beforeScreenAnswered {
+            answeredScreenQuestions = answeredScreenQuestions.isEmpty ? [] : Array(answeredScreenQuestions)
+        }
 
         if latestInterviewerTranscript != nil,
            now.timeIntervalSince(lastInterviewerSegmentAt) > maxAgeSeconds {
@@ -365,6 +372,8 @@ public final class InterviewSessionCoordinator: ObservableObject {
         lastInterviewerSegmentAt = .distantPast
         lastInterviewerRawText = ""
         recentSystemTranscripts.removeAll(keepingCapacity: false)
+        answeredScreenQuestions.removeAll(keepingCapacity: false)
+        pendingAnsweredQuestionsByCard.removeAll(keepingCapacity: false)
         latestSimilarityScore = nil
         latestMatchedRole = nil
         lastTTFTMs = nil
@@ -471,11 +480,11 @@ public final class InterviewSessionCoordinator: ObservableObject {
                 )
 
                 let effectiveMode = captured.effectiveMode
-                let analysis = try await Task.detached(priority: .userInitiated) {
+                let rawAnalysis = try await Task.detached(priority: .userInitiated) {
                     try ScreenProblemExtractor.analyze(cgImage: captured.image, presetMode: effectiveMode)
                 }.value
 
-                guard let analysis else {
+                guard let rawAnalysis else {
                     self.finishCard(
                         cardID,
                         error: "No readable text found on \(captured.sourceLabel). Try adjusting the preset region or window."
@@ -483,9 +492,26 @@ public final class InterviewSessionCoordinator: ObservableObject {
                     return
                 }
 
+                // Cross-capture deduplication: skip questions already answered in earlier captures of this session
+                let existingNorms = self.answeredScreenQuestions.map(\.normalized)
+                let dedup = rawAnalysis.filteringOutAnsweredQuestions(existingNorms)
+                guard let analysis = dedup.filtered else {
+                    self.answers.removeAll { $0.id == cardID }
+                    self.statusBanner = "All \(dedup.totalDetected) question(s) on this screen were already answered below. Scroll to new questions or press ⌘⇧K to reset."
+                    return
+                }
+                if dedup.skippedCount > 0 {
+                    self.statusBanner = "Skipped \(dedup.skippedCount) already-answered question(s); answering \(analysis.questionCount) new."
+                } else {
+                    self.statusBanner = nil
+                }
+
+                let questionsToRecord = analysis.uniqueQuestions.isEmpty ? [analysis.headline] : analysis.uniqueQuestions
+                self.pendingAnsweredQuestionsByCard[cardID] = questionsToRecord
+
                 if let idx = self.answers.firstIndex(where: { $0.id == cardID }) {
                     self.answers[idx].question = analysis.headline
-                    self.answers[idx].questionParts = analysis.uniqueQuestions.isEmpty ? [analysis.headline] : analysis.uniqueQuestions
+                    self.answers[idx].questionParts = questionsToRecord
                     self.answers[idx].screenCaptureBadge = analysis.badgeLabel
                     self.answers[idx].screenProblemKind = analysis.kind
                     self.answers[idx].isMultiScreenQuestion = analysis.isMultiQuestion
@@ -501,7 +527,7 @@ public final class InterviewSessionCoordinator: ObservableObject {
                 )
                 let entry = TranscriptEntry(
                     role: .interviewer,
-                    text: "[\(analysis.badgeLabel)] \(analysis.headline)",
+                    text: "[\(analysis.badgeLabel)] \(analysis.headline.replacingOccurrences(of: "\n", with: " | "))",
                     similarityScore: nil,
                     triggeredAnswer: true
                 )
@@ -516,7 +542,7 @@ public final class InterviewSessionCoordinator: ObservableObject {
                 )
                 let maxTokens: Int
                 if analysis.isMultiQuestion {
-                    maxTokens = min(1100, max(560, analysis.questionCount * 185))
+                    maxTokens = min(1400, max(600, analysis.questionCount * 210))
                 } else if analysis.kind == .theory {
                     maxTokens = max(280, self.settings.defaultMaxTokens + 60)
                 } else {
@@ -874,65 +900,106 @@ public final class InterviewSessionCoordinator: ObservableObject {
                 }
             }
 
-            do {
-                let stream = self.llmClient.streamChatCompletion(
-                    baseURL: baseURL,
-                    model: modelParam,
-                    messages: messages,
-                    maxTokens: maxTokens,
-                    temperature: temp,
-                    topP: topP,
-                    cachePrompt: cachePrompt
-                )
-
+            var attempts = 0
+            while true {
+                attempts += 1
+                var emittedAnyToken = false
                 var buffer = append ? self.currentCardText(cardID) : ""
-                for try await event in stream {
-                    if Task.isCancelled { break }
-                    switch event {
-                    case .token(let delta, let ttft):
-                        buffer.append(delta)
-                        if let idx = self.answers.firstIndex(where: { $0.id == cardID }) {
-                            if let screenKind = self.answers[idx].screenProblemKind {
-                                self.answers[idx].answerMarkdown = AnswerHumanizer.humanizeScreenAnswer(
-                                    buffer,
-                                    kind: screenKind,
-                                    isMultiQuestion: self.answers[idx].isMultiScreenQuestion,
-                                    isFinal: false
-                                )
-                            } else {
-                                self.answers[idx].answerMarkdown = AnswerHumanizer.humanize(buffer, isFinal: false)
+
+                do {
+                    let activeBaseURL: URL
+                    if attempts > 1 && mode == .bundledLlamaServer {
+                        await self.llamaServer.stop()
+                        activeBaseURL = try await self.llamaServer.startIfNeeded()
+                        self.isModelWarm = true
+                        self.modelStatusText = "Model Warm"
+                    } else {
+                        activeBaseURL = baseURL
+                    }
+
+                    let stream = self.llmClient.streamChatCompletion(
+                        baseURL: activeBaseURL,
+                        model: modelParam,
+                        messages: messages,
+                        maxTokens: maxTokens,
+                        temperature: temp,
+                        topP: topP,
+                        cachePrompt: cachePrompt
+                    )
+
+                    for try await event in stream {
+                        if Task.isCancelled { break }
+                        switch event {
+                        case .token(let delta, let ttft):
+                            emittedAnyToken = true
+                            buffer.append(delta)
+                            if let idx = self.answers.firstIndex(where: { $0.id == cardID }) {
+                                if let screenKind = self.answers[idx].screenProblemKind {
+                                    self.answers[idx].answerMarkdown = AnswerHumanizer.humanizeScreenAnswer(
+                                        buffer,
+                                        kind: screenKind,
+                                        isMultiQuestion: self.answers[idx].isMultiScreenQuestion,
+                                        isFinal: false
+                                    )
+                                } else {
+                                    self.answers[idx].answerMarkdown = AnswerHumanizer.humanize(buffer, isFinal: false)
+                                }
+                                if let ttft {
+                                    self.answers[idx].ttftMs = ttft
+                                    self.lastTTFTMs = ttft
+                                }
                             }
-                            if let ttft {
-                                self.answers[idx].ttftMs = ttft
-                                self.lastTTFTMs = ttft
-                            }
-                        }
-                    case .finished(_, let ttft, let totalMs):
-                        if let idx = self.answers.firstIndex(where: { $0.id == cardID }) {
-                            if let screenKind = self.answers[idx].screenProblemKind {
-                                self.answers[idx].answerMarkdown = AnswerHumanizer.humanizeScreenAnswer(
-                                    buffer,
-                                    kind: screenKind,
-                                    isMultiQuestion: self.answers[idx].isMultiScreenQuestion,
-                                    isFinal: true
-                                )
-                            } else {
-                                self.answers[idx].answerMarkdown = AnswerHumanizer.humanize(buffer, isFinal: true)
-                            }
-                            self.answers[idx].isStreaming = false
-                            self.answers[idx].ttftMs = ttft ?? self.answers[idx].ttftMs
-                            self.answers[idx].totalMs = totalMs
-                            if let ttft {
-                                self.lastTTFTMs = ttft
+                        case .finished(_, let ttft, let totalMs):
+                            if let idx = self.answers.firstIndex(where: { $0.id == cardID }) {
+                                let finalMarkdown: String
+                                if let screenKind = self.answers[idx].screenProblemKind {
+                                    finalMarkdown = AnswerHumanizer.humanizeScreenAnswer(
+                                        buffer,
+                                        kind: screenKind,
+                                        isMultiQuestion: self.answers[idx].isMultiScreenQuestion,
+                                        isFinal: true
+                                    )
+                                } else {
+                                    finalMarkdown = AnswerHumanizer.humanize(buffer, isFinal: true)
+                                }
+                                self.answers[idx].answerMarkdown = finalMarkdown
+                                self.answers[idx].isStreaming = false
+                                self.answers[idx].ttftMs = ttft ?? self.answers[idx].ttftMs
+                                self.answers[idx].totalMs = totalMs
+                                if let ttft {
+                                    self.lastTTFTMs = ttft
+                                }
+                                // Only mark screen questions as answered once a non-empty answer finishes
+                                if !finalMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                                   let pending = self.pendingAnsweredQuestionsByCard.removeValue(forKey: cardID) {
+                                    let now = Date()
+                                    for q in pending {
+                                        let norm = ScreenProblemExtractor.canonicalQuestionNorm(q)
+                                        if !norm.isEmpty {
+                                            self.answeredScreenQuestions.append((question: q, normalized: norm, timestamp: now))
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
+                    if let idx = self.answers.firstIndex(where: { $0.id == cardID }) {
+                        self.answers[idx].isStreaming = false
+                    }
+                    break
+                } catch {
+                    let shouldRetryServer = mode == .bundledLlamaServer
+                        && !emittedAnyToken
+                        && attempts == 1
+                        && !Task.isCancelled
+                    if shouldRetryServer {
+                        self.modelStatusText = "Restarting LLM…"
+                        continue
+                    }
+                    self.pendingAnsweredQuestionsByCard.removeValue(forKey: cardID)
+                    self.finishCard(cardID, error: error.localizedDescription)
+                    break
                 }
-                if let idx = self.answers.firstIndex(where: { $0.id == cardID }) {
-                    self.answers[idx].isStreaming = false
-                }
-            } catch {
-                self.finishCard(cardID, error: error.localizedDescription)
             }
         }
     }
