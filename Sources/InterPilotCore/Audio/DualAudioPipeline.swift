@@ -43,6 +43,8 @@ public final class DualAudioPipeline: @unchecked Sendable {
 
     private var latestMicLevel: Float = 0
     private var latestSysLevel: Float = 0
+    private var latestMicRawRMS: Float = 0
+    private var latestSysRawRMS: Float = 0
     private let levelLock = NSLock()
 
     public init(speechThreshold: Float = 0.35, silenceDurationMs: Int = 600, enableVoiceProcessing: Bool = false) throws {
@@ -81,8 +83,15 @@ public final class DualAudioPipeline: @unchecked Sendable {
         } else {
             micCapture.onSamples16k = { [weak self] samples, level in
                 guard let self else { return }
-                self.updateLevel(mic: level, sys: nil)
-                if level > 0.22 {
+                let micRaw = AudioResampler.rawRMS(samples)
+                self.updateLevel(mic: level, sys: nil, micRaw: micRaw, sysRaw: nil)
+                self.levelLock.lock()
+                let sysLevel = self.latestSysLevel
+                let sysRaw = self.latestSysRawRMS
+                self.levelLock.unlock()
+                // Only treat mic audio as direct candidate speech when system audio is quiet
+                // or the mic energy clearly exceeds open-speaker playback energy (avoids bleed locking hasRecentMicActivity = true).
+                if level > 0.28 && (sysLevel < 0.12 || micRaw > sysRaw * 1.35) {
                     self.micStateLock.lock()
                     self.lastMicSpeechTime = Date()
                     self.micStateLock.unlock()
@@ -190,7 +199,8 @@ public final class DualAudioPipeline: @unchecked Sendable {
     }
 
     private func handleSystemSamples(_ samples: [Float], level: Float) {
-        updateLevel(mic: nil, sys: level)
+        let sysRaw = AudioResampler.rawRMS(samples)
+        updateLevel(mic: nil, sys: level, micRaw: nil, sysRaw: sysRaw)
         if level > 0.10 {
             sysStateLock.lock()
             lastSystemAudioTime = Date()
@@ -208,10 +218,12 @@ public final class DualAudioPipeline: @unchecked Sendable {
         }
     }
 
-    private func updateLevel(mic: Float?, sys: Float?) {
+    private func updateLevel(mic: Float?, sys: Float?, micRaw: Float? = nil, sysRaw: Float? = nil) {
         levelLock.lock()
         if let mic { latestMicLevel = mic }
         if let sys { latestSysLevel = sys }
+        if let micRaw { latestMicRawRMS = micRaw }
+        if let sysRaw { latestSysRawRMS = sysRaw }
         let m = latestMicLevel
         let s = latestSysLevel
         levelLock.unlock()

@@ -119,11 +119,17 @@ public final class AudioResampler: @unchecked Sendable {
         return convert(pcmBuffer)
     }
 
-    /// Computes normalized RMS meter level in [0.0, 1.0] mapped across -55 dBFS to -6 dBFS.
-    public static func normalizedRMSLevel(_ samples: [Float]) -> Float {
+    /// Computes raw linear RMS amplitude via Accelerate/vDSP.
+    public static func rawRMS(_ samples: [Float]) -> Float {
         guard !samples.isEmpty else { return 0 }
         var rms: Float = 0
         vDSP_rmsqv(samples, 1, &rms, vDSP_Length(samples.count))
+        return rms
+    }
+
+    /// Computes normalized RMS meter level in [0.0, 1.0] mapped across -55 dBFS to -6 dBFS.
+    public static func normalizedRMSLevel(_ samples: [Float]) -> Float {
+        let rms = rawRMS(samples)
         guard rms > 1e-6 else { return 0 }
         let db = 20.0 * log10(rms)
         let normalized = (db + 55.0) / 49.0

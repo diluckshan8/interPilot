@@ -30,10 +30,11 @@ public final class RollingConversationMemory: @unchecked Sendable {
     public let maxRecentTurns: Int
     public let maxTotalPromptTokens: Int
     public let maxSummaryTokens: Int
+    public let maxTurnAgeSeconds: TimeInterval
 
     private let lock = NSLock()
     private var turns: [ConversationTurn] = []
-    private var summaryBullets: [String] = []
+    private var summaryEntries: [(bullet: String, timestamp: Date)] = []
 
     private static let topicStopwords: Set<String> = [
         "the", "and", "for", "that", "this", "with", "from", "have", "has", "was", "were",
@@ -46,11 +47,13 @@ public final class RollingConversationMemory: @unchecked Sendable {
     public init(
         maxRecentTurns: Int = 10,
         maxTotalPromptTokens: Int = 1850,
-        maxSummaryTokens: Int = 300
+        maxSummaryTokens: Int = 300,
+        maxTurnAgeSeconds: TimeInterval = 20 * 60
     ) {
         self.maxRecentTurns = max(2, maxRecentTurns)
         self.maxTotalPromptTokens = max(500, maxTotalPromptTokens)
         self.maxSummaryTokens = max(80, maxSummaryTokens)
+        self.maxTurnAgeSeconds = max(60, maxTurnAgeSeconds)
     }
 
     public var recentTurns: [ConversationTurn] {
@@ -62,7 +65,7 @@ public final class RollingConversationMemory: @unchecked Sendable {
     public var earlierTopicsSummary: String {
         lock.lock()
         defer { lock.unlock() }
-        return summaryBullets.joined(separator: "\n")
+        return summaryEntries.map(\.bullet).joined(separator: "\n")
     }
 
     public func append(role: SpeakerRole, text: String, timestamp: Date = Date(), similarityScore: Float? = nil, systemPromptTokens: Int = 260) {
@@ -72,9 +75,17 @@ public final class RollingConversationMemory: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
+        _ = pruneExpiredLocked(olderThan: maxTurnAgeSeconds, now: timestamp)
         let turn = ConversationTurn(role: role, text: cleaned, timestamp: timestamp, similarityScore: similarityScore)
         turns.append(turn)
         compactLocked(systemPromptTokens: systemPromptTokens)
+    }
+
+    @discardableResult
+    public func pruneExpired(olderThan maxAgeSeconds: TimeInterval? = nil, now: Date = Date()) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return pruneExpiredLocked(olderThan: maxAgeSeconds ?? maxTurnAgeSeconds, now: now)
     }
 
     public func latestTurn(for role: SpeakerRole) -> ConversationTurn? {
@@ -114,7 +125,7 @@ public final class RollingConversationMemory: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         turns.removeAll(keepingCapacity: false)
-        summaryBullets.removeAll(keepingCapacity: false)
+        summaryEntries.removeAll(keepingCapacity: false)
     }
 
     public func totalPromptTokens(systemPromptTokens: Int = 260) -> Int {
@@ -126,7 +137,7 @@ public final class RollingConversationMemory: @unchecked Sendable {
     public func snapshot() -> (turns: [ConversationTurn], summary: String) {
         lock.lock()
         defer { lock.unlock() }
-        return (turns, summaryBullets.joined(separator: "\n"))
+        return (turns, summaryEntries.map(\.bullet).joined(separator: "\n"))
     }
 
     public static func estimateTokens(_ text: String) -> Int {
@@ -135,7 +146,7 @@ public final class RollingConversationMemory: @unchecked Sendable {
     }
 
     private func estimatedTokensLocked(systemPromptTokens: Int) -> Int {
-        let summaryText = summaryBullets.joined(separator: "\n")
+        let summaryText = summaryEntries.map(\.bullet).joined(separator: "\n")
         let summaryTokens = summaryText.isEmpty ? 0 : Self.estimateTokens(summaryText)
         let turnsTokens = turns.reduce(0) { $0 + Self.estimateTokens($1.labeledText) }
         return systemPromptTokens + summaryTokens + turnsTokens
@@ -173,14 +184,27 @@ public final class RollingConversationMemory: @unchecked Sendable {
     private func foldIntoSummaryLocked(_ turn: ConversationTurn) {
         let gist = Self.compactGist(for: turn)
         guard !gist.isEmpty else { return }
-        summaryBullets.append(gist)
+        summaryEntries.append((bullet: gist, timestamp: turn.timestamp))
         trimSummaryLocked()
     }
 
     private func trimSummaryLocked() {
-        while !summaryBullets.isEmpty && Self.estimateTokens(summaryBullets.joined(separator: "\n")) > maxSummaryTokens {
-            summaryBullets.removeFirst()
+        while !summaryEntries.isEmpty && Self.estimateTokens(summaryEntries.map(\.bullet).joined(separator: "\n")) > maxSummaryTokens {
+            summaryEntries.removeFirst()
         }
+    }
+
+    private func pruneExpiredLocked(olderThan maxAgeSeconds: TimeInterval, now: Date) -> Int {
+        let beforeTurns = turns.count
+        let beforeSummary = summaryEntries.count
+        turns.removeAll { now.timeIntervalSince($0.timestamp) > maxAgeSeconds }
+        summaryEntries.removeAll { now.timeIntervalSince($0.timestamp) > maxAgeSeconds }
+        let removed = (beforeTurns - turns.count) + (beforeSummary - summaryEntries.count)
+        if removed > 0 {
+            turns = turns.isEmpty ? [] : Array(turns)
+            summaryEntries = summaryEntries.isEmpty ? [] : Array(summaryEntries)
+        }
+        return removed
     }
 
     private static func compactGist(for turn: ConversationTurn) -> String {

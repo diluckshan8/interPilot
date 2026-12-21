@@ -211,11 +211,11 @@ public struct VoiceEnrollmentWizardView: View {
                     Text("Match Threshold")
                         .font(.system(size: 12, weight: .medium))
                     Spacer()
-                    Text(String(format: "%.2f (default 0.40)", settings.speakerSimilarityThreshold))
+                    Text(String(format: "%.2f (default 0.58)", settings.speakerSimilarityThreshold))
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundColor(.secondary)
                 }
-                Slider(value: $settings.speakerSimilarityThreshold, in: 0.20...0.75, step: 0.01)
+                Slider(value: $settings.speakerSimilarityThreshold, in: 0.30...0.85, step: 0.01)
             }
         }
     }

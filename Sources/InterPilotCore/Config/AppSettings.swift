@@ -61,11 +61,12 @@ public final class AppSettings: ObservableObject {
         static let transcriptExpanded = "transcriptExpanded"
         static let enableHardwareVoiceProcessing = "enableHardwareVoiceProcessing"
         static let didMigrateToSmallMultiAccentV1 = "didMigrateToSmallMultiAccentV1"
+        static let didMigrateVoiceThresholdV2 = "didMigrateVoiceThresholdV2"
     }
 
     @Published public var speakerSimilarityThreshold: Float {
         didSet {
-            let clamped = min(max(speakerSimilarityThreshold, 0.20), 0.75)
+            let clamped = min(max(speakerSimilarityThreshold, 0.30), 0.85)
             if clamped != speakerSimilarityThreshold { speakerSimilarityThreshold = clamped; return }
             defaults.set(clamped, forKey: Keys.speakerSimilarityThreshold)
         }
@@ -141,7 +142,15 @@ public final class AppSettings: ObservableObject {
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        self.speakerSimilarityThreshold = defaults.object(forKey: Keys.speakerSimilarityThreshold) as? Float ?? 0.40
+        let storedThreshold = defaults.object(forKey: Keys.speakerSimilarityThreshold) as? Float
+        if defaults == .standard && !defaults.bool(forKey: Keys.didMigrateVoiceThresholdV2) {
+            let migrated: Float = (storedThreshold == nil || storedThreshold! <= 0.45) ? 0.58 : storedThreshold!
+            self.speakerSimilarityThreshold = migrated
+            defaults.set(migrated, forKey: Keys.speakerSimilarityThreshold)
+            defaults.set(true, forKey: Keys.didMigrateVoiceThresholdV2)
+        } else {
+            self.speakerSimilarityThreshold = storedThreshold ?? 0.58
+        }
         self.vadSilenceDurationMs = defaults.object(forKey: Keys.vadSilenceDurationMs) as? Int ?? 600
         self.vadSpeechThreshold = defaults.object(forKey: Keys.vadSpeechThreshold) as? Float ?? 0.35
         if defaults == .standard && !defaults.bool(forKey: Keys.didMigrateToSmallMultiAccentV1) {

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct AnswerCardModel: Identifiable, Sendable, Equatable {
@@ -90,10 +91,14 @@ public final class InterviewSessionCoordinator: ObservableObject {
     private let voiceTestState = VoiceTestState()
     private let voiceTestQueue = DispatchQueue(label: "com.local.interPilot.voiceTest")
 
+    public nonisolated static let sessionChatRetentionSeconds: TimeInterval = 20 * 60
+
     private var latestInterviewerTranscript: String?
     private var hasCandidateAnsweredSinceTopCard = false
     private var lastInterviewerSegmentAt: Date = .distantPast
     private var lastInterviewerRawText: String = ""
+    private var recentSystemTranscripts: [(normalized: String, timestamp: Date)] = []
+    private var backgroundPruneTask: Task<Void, Never>?
 
     @Published public var isListening = false
     @Published public var isStealthHidden = false
@@ -147,6 +152,60 @@ public final class InterviewSessionCoordinator: ObservableObject {
         }
 
         await ensureLLMReady()
+        startBackgroundMemoryPruner()
+    }
+
+    private func startBackgroundMemoryPruner() {
+        backgroundPruneTask?.cancel()
+        backgroundPruneTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                guard !Task.isCancelled else { break }
+                self?.pruneStaleSessionChats()
+            }
+        }
+    }
+
+    /// Removes session turns, summaries, transcript lines, and completed answer cards older than
+    /// `maxAgeSeconds` (default 20 minutes) to keep RAM usage flat on long interviews.
+    @discardableResult
+    public func pruneStaleSessionChats(
+        maxAgeSeconds: TimeInterval = sessionChatRetentionSeconds,
+        now: Date = Date()
+    ) -> Int {
+        let memRemoved = memory.pruneExpired(olderThan: maxAgeSeconds, now: now)
+
+        let beforeTranscripts = transcriptEntries.count
+        transcriptEntries.removeAll { now.timeIntervalSince($0.timestamp) > maxAgeSeconds }
+        let transcriptsRemoved = beforeTranscripts - transcriptEntries.count
+        if transcriptsRemoved > 0 {
+            transcriptEntries = transcriptEntries.isEmpty ? [] : Array(transcriptEntries)
+        }
+
+        let beforeAnswers = answers.count
+        answers.removeAll { !$0.isStreaming && now.timeIntervalSince($0.timestamp) > maxAgeSeconds }
+        let answersRemoved = beforeAnswers - answers.count
+        if answersRemoved > 0 {
+            answers = answers.isEmpty ? [] : Array(answers)
+        }
+
+        recentSystemTranscripts.removeAll { now.timeIntervalSince($0.timestamp) > 6.0 }
+
+        if latestInterviewerTranscript != nil,
+           now.timeIntervalSince(lastInterviewerSegmentAt) > maxAgeSeconds {
+            latestInterviewerTranscript = nil
+            lastInterviewerRawText = ""
+            hasCandidateAnsweredSinceTopCard = false
+        }
+
+        let totalRemoved = memRemoved + transcriptsRemoved + answersRemoved
+        if totalRemoved > 0 {
+            if answers.isEmpty && memory.recentTurns.isEmpty {
+                Task { await self.llamaServer.clearSessionKVCache() }
+            }
+            _ = Darwin.malloc_zone_pressure_relief(nil, 0)
+        }
+        return totalRemoved
     }
 
     public func reloadVoiceprint() {
@@ -266,6 +325,8 @@ public final class InterviewSessionCoordinator: ObservableObject {
     }
 
     public func shutdown() async {
+        backgroundPruneTask?.cancel()
+        backgroundPruneTask = nil
         clearMemory(isAppQuitting: true)
         stopVoiceTest()
         await stopListening()
@@ -287,6 +348,7 @@ public final class InterviewSessionCoordinator: ObservableObject {
         hasCandidateAnsweredSinceTopCard = false
         lastInterviewerSegmentAt = .distantPast
         lastInterviewerRawText = ""
+        recentSystemTranscripts.removeAll(keepingCapacity: false)
         latestSimilarityScore = nil
         latestMatchedRole = nil
         lastTTFTMs = nil
@@ -368,20 +430,9 @@ public final class InterviewSessionCoordinator: ObservableObject {
            (audioPipeline?.hasRecentSystemAudioActivity ?? false),
            enrolledVoiceprint != nil,
            let sim = similarity,
-           sim < max(0.20, settings.speakerSimilarityThreshold - 0.06) {
+           sim < settings.speakerSimilarityThreshold {
             return
         }
-
-        let recentMicOverlap = audioPipeline?.hasRecentMicActivity ?? false
-        let decision = SpeakerRouter.route(
-            source: event.source,
-            similarityScore: similarity,
-            threshold: settings.speakerSimilarityThreshold,
-            recentMicActivityOverlap: recentMicOverlap
-        )
-
-        latestSimilarityScore = similarity
-        latestMatchedRole = decision.role
 
         // 2. Transcribe via preloaded Whisper with active domain context hint for multi-accent accuracy
         let contextHint = latestInterviewerTranscript ?? memory.earlierTopicsSummary
@@ -394,16 +445,51 @@ public final class InterviewSessionCoordinator: ObservableObject {
             return
         }
 
-        // Echo duplicate fallback when no voiceprint is enrolled yet and VoiceProcessingIO is OFF
-        if !event.isPartial,
-           event.source == .microphone,
+        let now = Date()
+        recentSystemTranscripts.removeAll { now.timeIntervalSince($0.timestamp) > 6.0 }
+        let normalizedText = QuestionDetector.normalize(text)
+
+        // Open-speaker echo filter: drop mic segments mirroring system audio heard in the last 6 seconds
+        if event.source == .microphone,
            !settings.enableHardwareVoiceProcessing,
-           enrolledVoiceprint == nil,
-           Date().timeIntervalSince(lastInterviewerSegmentAt) <= 1.2,
-           QuestionDetector.normalizedSimilarity(
-               QuestionDetector.normalize(text),
-               QuestionDetector.normalize(lastInterviewerRawText)
-           ) > 0.82 {
+           !normalizedText.isEmpty,
+           recentSystemTranscripts.contains(where: {
+               QuestionDetector.normalizedSimilarity(normalizedText, $0.normalized) > 0.70
+           }) {
+            return
+        }
+
+        // Joint voice + linguistic verification prevents same-accent interviewers (e.g. YouTube mock interviews)
+        // from being misclassified as the candidate, and prevents third-party mock answers from spamming the LLM.
+        let recentMicOverlap = audioPipeline?.hasRecentMicActivity ?? false
+        let decision = SpeakerRouter.verifyWithTranscript(
+            source: event.source,
+            similarityScore: similarity,
+            threshold: settings.speakerSimilarityThreshold,
+            transcript: text,
+            recentMicDirectSpeechOverlap: recentMicOverlap
+        )
+
+        if event.source == .systemAudio && !event.isPartial && !normalizedText.isEmpty {
+            recentSystemTranscripts.append((normalized: normalizedText, timestamp: now))
+        }
+
+        latestSimilarityScore = similarity
+        latestMatchedRole = decision.role
+
+        if !decision.shouldAppendToMemory && !decision.shouldTriggerLLM {
+            if !event.isPartial {
+                let entry = TranscriptEntry(
+                    role: decision.role,
+                    text: text,
+                    similarityScore: similarity,
+                    triggeredAnswer: false
+                )
+                transcriptEntries.append(entry)
+                if transcriptEntries.count > 60 {
+                    transcriptEntries.removeFirst(transcriptEntries.count - 60)
+                }
+            }
             return
         }
 

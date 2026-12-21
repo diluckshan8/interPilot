@@ -89,7 +89,12 @@ public final class QuestionDetector: @unchecked Sendable {
         self.similarityThreshold = similarityThreshold
     }
 
-    public func evaluate(text: String, now: Date = Date(), forceTrigger: Bool = false) -> QuestionDetectionResult {
+    public func evaluate(
+        text: String,
+        now: Date = Date(),
+        forceTrigger: Bool = false,
+        skipNarrativeCheck: Bool = false
+    ) -> QuestionDetectionResult {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return .ignore(reason: "Empty transcript")
@@ -123,6 +128,12 @@ public final class QuestionDetector: @unchecked Sendable {
         // 2. Reject pure conversational backchannels / pleasantries
         if Self.pureBackchannels.contains(normalized) {
             return .ignore(reason: "Backchannel or greeting")
+        }
+
+        // 2b. Reject first-person mock-candidate answer monologues so they never trigger answer cards
+        if !skipNarrativeCheck,
+           case .candidateAnswerNarrative(let reason) = InterviewerRoleVerifier.analyze(trimmed) {
+            return .ignore(reason: reason)
         }
 
         let words = normalized.split(separator: " ").map(String.init)

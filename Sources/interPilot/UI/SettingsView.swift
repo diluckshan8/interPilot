@@ -28,7 +28,7 @@ public struct SettingsView: View {
                     Text(String(format: "%.2f", settings.speakerSimilarityThreshold))
                         .font(.system(.body, design: .monospaced))
                 }
-                Slider(value: $settings.speakerSimilarityThreshold, in: 0.20...0.75, step: 0.01)
+                Slider(value: $settings.speakerSimilarityThreshold, in: 0.30...0.85, step: 0.01)
 
                 HStack {
                     Button(coordinator.isTestingVoice ? "Stop Voice Test" : "Test My Voice") {
