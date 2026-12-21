@@ -895,6 +895,14 @@ public final class InterviewSessionCoordinator: ObservableObject {
                     modelParam = nil
                     cachePrompt = true
                 } catch {
+                    if error is CancellationError && Task.isCancelled {
+                        self.pendingAnsweredQuestionsByCard.removeValue(forKey: cardID)
+                        if let idx = self.answers.firstIndex(where: { $0.id == cardID }) {
+                            self.answers[idx].isStreaming = false
+                        }
+                        return
+                    }
+                    self.pendingAnsweredQuestionsByCard.removeValue(forKey: cardID)
                     self.finishCard(cardID, error: error.localizedDescription)
                     return
                 }
@@ -988,6 +996,13 @@ public final class InterviewSessionCoordinator: ObservableObject {
                     }
                     break
                 } catch {
+                    if error is CancellationError && Task.isCancelled {
+                        self.pendingAnsweredQuestionsByCard.removeValue(forKey: cardID)
+                        if let idx = self.answers.firstIndex(where: { $0.id == cardID }) {
+                            self.answers[idx].isStreaming = false
+                        }
+                        break
+                    }
                     let shouldRetryServer = mode == .bundledLlamaServer
                         && !emittedAnyToken
                         && attempts == 1

@@ -67,7 +67,7 @@ public actor LlamaServerManager {
             return try await existingTask.value
         }
 
-        let task = Task<URL, Error> { [self] in
+        let task = Task.detached(priority: .userInitiated) { [self] in
             try await self.launchAndWarm(
                 binaryURL: binaryURL,
                 modelURL: modelURL,
@@ -90,7 +90,7 @@ public actor LlamaServerManager {
         modelURL: URL?,
         contextSize: Int
     ) async throws -> URL {
-        stop()
+        stopProcessOnly()
 
         guard let binaryURL, FileManager.default.isExecutableFile(atPath: binaryURL.path) else {
             throw LlamaServerError.binaryNotFound
@@ -165,6 +165,10 @@ public actor LlamaServerManager {
     public func stop() {
         startupTask?.cancel()
         startupTask = nil
+        stopProcessOnly()
+    }
+
+    private func stopProcessOnly() {
         stdoutPipe?.fileHandleForReading.readabilityHandler = nil
         stderrPipe?.fileHandleForReading.readabilityHandler = nil
         stdoutPipe = nil
@@ -297,9 +301,10 @@ public actor LlamaServerManager {
     }
 
     private static func sweepOrphanProcesses(matchingPath path: String) {
+        let escaped = NSRegularExpression.escapedPattern(for: path)
         let pkill = Process()
         pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-        pkill.arguments = ["-f", path]
+        pkill.arguments = ["-f", escaped]
         pkill.standardOutput = Pipe()
         pkill.standardError = Pipe()
         try? pkill.run()

@@ -62,4 +62,73 @@ struct NativeInferenceSmokeTests {
         #expect(loaded == true)
         await transcriber.unload()
     }
+
+    @Test("LlamaServerManager starts without CancellationError, handles concurrent callers, streams multi-question answer, and stops cleanly")
+    func llamaServerStartsStreamsAndStopsCleanly() async throws {
+        guard let binaryURL = ModelPaths.resolveLlamaServerBinary(),
+              let modelURL = ModelPaths.resolveQwenModel() else {
+            return
+        }
+
+        let server = LlamaServerManager()
+        do {
+            async let url1 = server.startIfNeeded(binaryURL: binaryURL, modelURL: modelURL)
+            async let url2 = server.startIfNeeded(binaryURL: binaryURL, modelURL: modelURL)
+            let (firstURL, secondURL) = try await (url1, url2)
+            #expect(firstURL == secondURL)
+
+            let analysis = ScreenProblemAnalysis(
+                kind: .theory,
+                detectedLanguage: "theory",
+                badgeLabel: "Screen • 2 Qs",
+                headline: "1. What is Spring Boot?\n2. Difference between HashMap and ConcurrentHashMap?",
+                cleanedProblemText: "1. What is Spring Boot?\n2. Difference between HashMap and ConcurrentHashMap?",
+                memorySummaryText: "2 questions",
+                uniqueQuestions: [
+                    "What is Spring Boot?",
+                    "Difference between HashMap and ConcurrentHashMap?"
+                ]
+            )
+            let memory = RollingConversationMemory(maxRecentTurns: 4)
+            let messages = PromptBuilder.buildScreenProblemMessages(analysis: analysis, memory: memory)
+            let client = LLMStreamingClient()
+            defer { client.invalidate() }
+
+            var buffer = ""
+            var sawFinished = false
+            let stream = client.streamChatCompletion(
+                baseURL: firstURL,
+                model: nil,
+                messages: messages,
+                maxTokens: 280,
+                temperature: 0.2,
+                topP: 0.9,
+                cachePrompt: true
+            )
+            for try await event in stream {
+                switch event {
+                case .token(let delta, _):
+                    buffer.append(delta)
+                case .finished:
+                    sawFinished = true
+                }
+            }
+
+            let sanitized = AnswerHumanizer.humanizeScreenAnswer(
+                buffer,
+                kind: .theory,
+                isMultiQuestion: true,
+                isFinal: true
+            )
+            #expect(sawFinished == true)
+            #expect(!sanitized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            #expect(sanitized.contains("1."))
+            #expect(sanitized.contains("2."))
+
+            await server.stop()
+        } catch {
+            await server.stop()
+            throw error
+        }
+    }
 }
