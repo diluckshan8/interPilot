@@ -107,7 +107,7 @@ public enum ScreenProblemCapturer {
         windowID: UInt32,
         windowBundleID: String,
         region: NormalizedScreenRect
-    ) async throws -> (image: CGImage, sourceLabel: String) {
+    ) async throws -> (image: CGImage, sourceLabel: String, effectiveMode: ScreenCapturePresetMode) {
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         guard !content.displays.isEmpty else {
             throw ScreenProblemCaptureError.noDisplayAvailable
@@ -136,7 +136,7 @@ public enum ScreenProblemCapturer {
                 do {
                     let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
                     let label = targetWindow.owningApplication?.applicationName ?? "Window"
-                    return (image, label)
+                    return (image, label, .window)
                 } catch {
                     // Fall through to display capture if the specific window disappeared mid-capture.
                 }
@@ -171,10 +171,10 @@ public enum ScreenProblemCapturer {
             guard let cropped = fullImage.cropping(to: cropRect) else {
                 throw ScreenProblemCaptureError.regionCropFailed
             }
-            return (cropped, "Preset Region")
+            return (cropped, "Preset Region", .region)
         }
 
-        return (fullImage, "Display \(targetDisplay.width)×\(targetDisplay.height)")
+        return (fullImage, "Display \(targetDisplay.width)×\(targetDisplay.height)", .display)
     }
 
     private static func resolveTargetWindow(

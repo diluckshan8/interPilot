@@ -137,6 +137,50 @@ Output format (follow exactly):
 - **Space Complexity:** `O(...)` - <simple reason tied to extra map, buffer, stack, or temp table>
 """
 
+    public static let screenTheorySingleSystemPrompt: String = """
+You are a real-time senior technical interview copilot. Answer the theory or conceptual question from the screen in clear, plain English that is easy to say aloud.
+
+Strict rules:
+- Plain, neutral senior-engineer tone. No greetings, filler, or slang.
+- Short sentences (under 22 words). One idea per sentence.
+- NEVER use em-dashes (—). Use commas, colons, or separate sentences.
+- NEVER use AI-tell words: delve, underscore, intricate, pivotal, crucial, paramount, showcase, foster, leverage, utilize, seamless, cutting-edge, groundbreaking, holistic, paradigm, realm, serves as, in order to.
+- Do NOT include ANY code block, SQL query, pseudo-code, or snippet.
+- Do NOT include Time Complexity or Space Complexity.
+
+Output format (follow exactly):
+**Direct Answer:** <1-2 clear spoken sentences>
+
+**Key Points:**
+- **<Concept / Point>:** <1 short, concrete sentence>
+- **<Concept / Point>:** <1 short, concrete sentence>
+- **<Concept / Point>:** <1 short, concrete sentence>
+"""
+
+    public static let screenMultiQuestionSystemPrompt: String = """
+You are a real-time senior technical interview copilot. The screen contains multiple unique questions numbered 1, 2, 3, and so on.
+
+Strict rules:
+- Answer each unique numbered question exactly ONCE, in order, using the same number (`1.`, `2.`, `3.`).
+- NEVER repeat or re-answer any question.
+- Leave ONE blank line between every numbered answer so each answer is easy to scan.
+- Plain, direct, neutral tone. Short sentences (under 22 words).
+- NEVER use em-dashes (—) or AI-tell words (delve, underscore, intricate, pivotal, crucial, paramount, showcase, foster, leverage, utilize, seamless, holistic, paradigm, realm, serves as, in order to).
+- For any theory, conceptual, or comparison question: do NOT provide ANY code block, SQL snippet, or Time/Space Complexity.
+- Provide a short code/SQL snippet and Time/Space Complexity ONLY if a specific numbered question explicitly asks you to write code, implement a function, or write a SQL query.
+
+Output format (blank line between every numbered item):
+1. **<Short topic label>:** <1-2 clear sentences. Add 1-2 brief bullets only if comparing concepts.>
+
+2. **<Short topic label>:** <1-2 clear sentences.>
+
+3. **<Short topic label>:** <1-2 clear sentences.>
+"""
+
+    public static let screenTheoryDeepDiveInstruction: String = """
+Expand on this conceptual question with senior-level depth: real production trade-offs, common pitfalls, edge cases, and when to choose one option over another. Keep sentences short and plain with no em-dashes or filler. Do NOT include any code blocks, SQL snippets, or Time/Space Complexity.
+"""
+
     public static let screenDeepDiveInstruction: String = """
 Expand on this coding or SQL solution with edge cases (nulls, duplicates, empty input, ties, overflow), an alternative trade-off (for example brute force vs optimal or CTE vs window function), and any relevant index or memory optimization. Keep sentences short, plain, and free of em-dashes or filler. Re-state Time Complexity and Space Complexity for the alternative if different.
 """
@@ -145,18 +189,37 @@ Expand on this coding or SQL solution with edge cases (nulls, duplicates, empty 
         analysis: ScreenProblemAnalysis,
         memory: RollingConversationMemory
     ) -> [ChatMessage] {
-        let langHint = analysis.kind == .sql ? analysis.detectedLanguage : analysis.detectedLanguage
+        let systemContent: String
         let taskInstruction: String
-        if analysis.kind == .sql {
+
+        if analysis.isMultiQuestion {
+            systemContent = screenMultiQuestionSystemPrompt
             taskInstruction = """
-Solve this SQL question using exact table and column names from the prompt (dialect: \(langHint)). Explain the query simply and give Time Complexity and Space Complexity based on row count N (and index or sort/partition cost).
+Answer these \(analysis.questionCount) unique questions from the screen once each, in order, numbered 1 to \(analysis.questionCount) with one blank line between every answer. Ignore any stray UI text. Do NOT include code or Time/Space Complexity for theory questions.
+
+Questions:
+\(analysis.cleanedProblemText)
+"""
+        } else if analysis.kind == .theory {
+            systemContent = screenTheorySingleSystemPrompt
+            taskInstruction = """
+Answer this conceptual/theory question plainly and concisely. Do NOT include any code blocks or Time/Space Complexity.
+
+Question text (OCR):
+\(analysis.cleanedProblemText)
+"""
+        } else if analysis.kind == .sql {
+            systemContent = screenProblemSystemPrompt
+            taskInstruction = """
+Solve this SQL question using exact table and column names from the prompt (dialect: \(analysis.detectedLanguage)). Explain the query simply and give Time Complexity and Space Complexity based on row count N (and index or sort/partition cost).
 
 Problem text (OCR):
 \(analysis.cleanedProblemText)
 """
         } else {
+            systemContent = screenProblemSystemPrompt
             taskInstruction = """
-Solve this coding question in \(langHint) (match the starter signature if visible). Write simple, readable code, explain how it works in 2-3 short bullets, and give Time Complexity and Space Complexity.
+Solve this coding question in \(analysis.detectedLanguage) (match the starter signature if visible). Write simple, readable code, explain how it works in 2-3 short bullets, and give Time Complexity and Space Complexity.
 
 Problem text (OCR):
 \(analysis.cleanedProblemText)
@@ -170,7 +233,7 @@ Problem text (OCR):
         }
 
         return [
-            ChatMessage(role: "system", content: screenProblemSystemPrompt),
+            ChatMessage(role: "system", content: systemContent),
             ChatMessage(role: "user", content: userContent)
         ]
     }
@@ -180,6 +243,14 @@ Problem text (OCR):
         kind: ScreenProblemKind,
         previousAnswer: String
     ) -> [ChatMessage] {
+        if kind == .theory {
+            return [
+                ChatMessage(role: "system", content: screenTheorySingleSystemPrompt),
+                ChatMessage(role: "user", content: "Answer this conceptual/theory question:\n\(problemContext)"),
+                ChatMessage(role: "assistant", content: previousAnswer),
+                ChatMessage(role: "user", content: screenTheoryDeepDiveInstruction)
+            ]
+        }
         let kindLabel = kind == .sql ? "SQL" : "coding"
         return [
             ChatMessage(role: "system", content: screenProblemSystemPrompt),

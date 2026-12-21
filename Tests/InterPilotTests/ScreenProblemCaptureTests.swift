@@ -172,4 +172,121 @@ struct ScreenProblemCaptureTests {
         #expect(abs(reloaded.presetRegion.width - 0.50) < 0.001)
         #expect(abs(reloaded.presetRegion.height - 0.60) < 0.001)
     }
+
+    @Test("Filters macOS menu bar, browser tabs, URL bar, Dock, left sidebar, and cookie banners")
+    func filtersMacOSAndBrowserChrome() {
+        let boxes: [ScreenTextBox] = [
+            // macOS top menu bar (midY >= 0.960)
+            ScreenTextBox(text: "Chrome File Edit View History Bookmarks Profiles Tab Window Help", boundingBox: CGRect(x: 0.02, y: 0.965, width: 0.58, height: 0.025)),
+            ScreenTextBox(text: "Mon Dec 22 12:00 AM", boundingBox: CGRect(x: 0.84, y: 0.965, width: 0.14, height: 0.025)),
+            // Browser tab strip & bookmarks bar
+            ScreenTextBox(text: "Java Interview Prep", boundingBox: CGRect(x: 0.05, y: 0.915, width: 0.14, height: 0.025)),
+            ScreenTextBox(text: "×", boundingBox: CGRect(x: 0.20, y: 0.915, width: 0.015, height: 0.025)),
+            ScreenTextBox(text: "New Tab", boundingBox: CGRect(x: 0.23, y: 0.915, width: 0.08, height: 0.025)),
+            ScreenTextBox(text: "Search Google or type a URL", boundingBox: CGRect(x: 0.16, y: 0.875, width: 0.25, height: 0.025)),
+            // Left navigation sidebar (narrow items to the left of main content)
+            ScreenTextBox(text: "Overview", boundingBox: CGRect(x: 0.02, y: 0.72, width: 0.08, height: 0.025)),
+            ScreenTextBox(text: "Modules", boundingBox: CGRect(x: 0.02, y: 0.66, width: 0.08, height: 0.025)),
+            ScreenTextBox(text: "Quizzes", boundingBox: CGRect(x: 0.02, y: 0.60, width: 0.08, height: 0.025)),
+            // Cookie banner & bottom Dock
+            ScreenTextBox(text: "Accept all cookies", boundingBox: CGRect(x: 0.30, y: 0.08, width: 0.16, height: 0.025)),
+            ScreenTextBox(text: "Finder", boundingBox: CGRect(x: 0.35, y: 0.008, width: 0.06, height: 0.02)),
+            // Main content (starts at x = 0.24)
+            ScreenTextBox(text: "What is the difference between HashMap and ConcurrentHashMap in Java?", boundingBox: CGRect(x: 0.24, y: 0.68, width: 0.66, height: 0.04)),
+            ScreenTextBox(text: "100%", boundingBox: CGRect(x: 0.90, y: 0.965, width: 0.04, height: 0.025))
+        ]
+
+        let analysis = ScreenProblemExtractor.analyze(boxes: boxes, presetMode: .display)
+        #expect(analysis != nil)
+        guard let result = analysis else { return }
+
+        #expect(result.kind == .theory)
+        #expect(result.badgeLabel == "Screen • Theory")
+        let lower = result.cleanedProblemText.lowercased()
+        #expect(lower.contains("hashmap"))
+        #expect(lower.contains("concurrenthashmap"))
+        #expect(!lower.contains("file edit"))
+        #expect(!lower.contains("mon dec"))
+        #expect(!lower.contains("new tab"))
+        #expect(!lower.contains("search google"))
+        #expect(!lower.contains("overview"))
+        #expect(!lower.contains("modules"))
+        #expect(!lower.contains("accept all cookies"))
+        #expect(!lower.contains("finder"))
+    }
+
+    @Test("Classifies conceptual SQL/Java questions as theory and strips code and complexity")
+    func theoryQuestionNoCodeNoComplexity() {
+        let boxes: [ScreenTextBox] = [
+            ScreenTextBox(text: "What is the difference between INNER JOIN and LEFT JOIN in SQL?", boundingBox: CGRect(x: 0.08, y: 0.72, width: 0.78, height: 0.04))
+        ]
+
+        let analysis = ScreenProblemExtractor.analyze(boxes: boxes, presetMode: .region)
+        #expect(analysis != nil)
+        guard let result = analysis else { return }
+
+        #expect(result.kind == .theory)
+        #expect(result.badgeLabel == "Screen • Theory")
+
+        let messages = PromptBuilder.buildScreenProblemMessages(
+            analysis: result,
+            memory: RollingConversationMemory(maxRecentTurns: 4)
+        )
+        #expect(messages[0].content.contains("Do NOT include ANY code block"))
+        #expect(messages[0].content.contains("Do NOT include Time Complexity or Space Complexity"))
+
+        // Deterministic sanitizer strips accidental code fence and complexity block
+        let rawModelReply = """
+        **Direct Answer:** INNER JOIN returns only matching rows, while LEFT JOIN keeps all rows from the left table.
+
+        ```sql
+        SELECT * FROM a LEFT JOIN b ON a.id = b.id;
+        ```
+
+        **Key Points:**
+        - **Unmatched rows:** LEFT JOIN fills missing right-table columns with NULL.
+
+        **Complexity:**
+        - **Time Complexity:** `O(N)` - scans rows once.
+        - **Space Complexity:** `O(1)` - constant memory.
+        """
+        let sanitized = AnswerHumanizer.humanizeScreenAnswer(rawModelReply, kind: .theory, isMultiQuestion: false)
+        #expect(!sanitized.contains("```"))
+        #expect(!sanitized.contains("SELECT * FROM"))
+        #expect(!sanitized.lowercased().contains("time complexity"))
+        #expect(!sanitized.lowercased().contains("space complexity"))
+        #expect(sanitized.contains("INNER JOIN returns only matching rows"))
+        #expect(sanitized.contains("Unmatched rows"))
+    }
+
+    @Test("Deduplicates repeated on-screen questions and enforces numbered spacing")
+    func multiQuestionDeduplicationAndSpacing() {
+        let boxes: [ScreenTextBox] = [
+            // Header repeat of Q1 (should deduplicate)
+            ScreenTextBox(text: "What is the difference between @Component and @Bean in Spring Boot?", boundingBox: CGRect(x: 0.06, y: 0.80, width: 0.82, height: 0.035)),
+            // Numbered questions including a duplicate repeat of Q1
+            ScreenTextBox(text: "1. What is the difference between @Component and @Bean in Spring Boot?", boundingBox: CGRect(x: 0.06, y: 0.70, width: 0.82, height: 0.035)),
+            ScreenTextBox(text: "2. How does Kafka guarantee message ordering within a partition?", boundingBox: CGRect(x: 0.06, y: 0.60, width: 0.82, height: 0.035)),
+            ScreenTextBox(text: "3. What is the difference between @Component and @Bean in Spring Boot?", boundingBox: CGRect(x: 0.06, y: 0.50, width: 0.82, height: 0.035)),
+            ScreenTextBox(text: "4. Explain optimistic locking vs pessimistic locking in JPA.", boundingBox: CGRect(x: 0.06, y: 0.40, width: 0.82, height: 0.035))
+        ]
+
+        let analysis = ScreenProblemExtractor.analyze(boxes: boxes, presetMode: .region)
+        #expect(analysis != nil)
+        guard let result = analysis else { return }
+
+        #expect(result.isMultiQuestion == true)
+        #expect(result.questionCount == 3)
+        #expect(result.badgeLabel == "Screen • 3 Qs")
+        #expect(result.kind == .theory)
+
+        let compactMultiReply = """
+        1. **@Component vs @Bean:** @Component auto-detects classes; @Bean registers objects from factory methods.
+        2. **Kafka ordering:** Kafka preserves order only within a single partition using append-only offsets.
+        3. **Locking:** Optimistic locking checks a version column on commit; pessimistic locking holds a DB row lock.
+        """
+        let spaced = AnswerHumanizer.humanizeScreenAnswer(compactMultiReply, kind: .theory, isMultiQuestion: true)
+        #expect(spaced.contains("\n\n2. **Kafka ordering:**"))
+        #expect(spaced.contains("\n\n3. **Locking:**"))
+    }
 }

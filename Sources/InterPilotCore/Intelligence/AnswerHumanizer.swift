@@ -74,6 +74,115 @@ public enum AnswerHumanizer {
         return result
     }
 
+    public static func humanizeScreenAnswer(
+        _ markdown: String,
+        kind: ScreenProblemKind,
+        isMultiQuestion: Bool,
+        isFinal: Bool = true
+    ) -> String {
+        guard !markdown.isEmpty else { return markdown }
+        var text = humanize(markdown, isFinal: isFinal)
+
+        if kind == .theory {
+            text = stripCodeFencesAndComplexity(text)
+        }
+
+        if isMultiQuestion {
+            text = enforceNumberedAnswerSpacing(text)
+        }
+
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Strips any fenced code blocks and Time/Space Complexity lines on theory answers.
+    private static func stripCodeFencesAndComplexity(_ input: String) -> String {
+        let lines = input.components(separatedBy: .newlines)
+        var kept: [String] = []
+        var inCodeBlock = false
+        var skippingComplexityBlock = false
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                inCodeBlock.toggle()
+                continue
+            }
+            if inCodeBlock {
+                continue
+            }
+
+            let lower = trimmed.lowercased()
+            let isComplexityHeading = lower == "**complexity:**"
+                || lower == "complexity:"
+                || lower == "### complexity"
+                || lower == "## complexity"
+            if isComplexityHeading {
+                skippingComplexityBlock = true
+                continue
+            }
+            let isComplexityBullet = lower.contains("time complexity")
+                || lower.contains("space complexity")
+            if isComplexityBullet {
+                continue
+            }
+            if skippingComplexityBlock {
+                if trimmed.isEmpty {
+                    skippingComplexityBlock = false
+                    continue
+                }
+                if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                    continue
+                }
+                skippingComplexityBlock = false
+            }
+
+            kept.append(line)
+        }
+
+        return collapseExtraBlankLines(kept).joined(separator: "\n")
+    }
+
+    /// Inserts a blank line before top-level numbered items (`2. `, `3. `, ...) outside fenced code blocks.
+    private static func enforceNumberedAnswerSpacing(_ input: String) -> String {
+        let lines = input.components(separatedBy: .newlines)
+        var output: [String] = []
+        var inCodeBlock = false
+        let numberedPattern = #"^(?:\*\*)?\d{1,2}[.)](?:\*\*)?\s+"#
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                inCodeBlock.toggle()
+                output.append(line)
+                continue
+            }
+
+            if !inCodeBlock,
+               trimmed.range(of: numberedPattern, options: .regularExpression) != nil,
+               let previous = output.last,
+               !previous.trimmingCharacters(in: .whitespaces).isEmpty {
+                output.append("")
+            }
+            output.append(line)
+        }
+
+        return collapseExtraBlankLines(output).joined(separator: "\n")
+    }
+
+    private static func collapseExtraBlankLines(_ lines: [String]) -> [String] {
+        var result: [String] = []
+        var previousBlank = false
+        for line in lines {
+            let isBlank = line.trimmingCharacters(in: .whitespaces).isEmpty
+            if isBlank && previousBlank {
+                continue
+            }
+            result.append(isBlank ? "" : line)
+            previousBlank = isBlank
+        }
+        return result
+    }
+
     private struct Segment {
         let isCode: Bool
         let text: String

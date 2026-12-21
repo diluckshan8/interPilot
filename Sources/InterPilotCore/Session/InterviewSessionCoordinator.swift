@@ -13,6 +13,7 @@ public struct AnswerCardModel: Identifiable, Sendable, Equatable {
     public var wasCorrectedByCandidate: Bool
     public var screenCaptureBadge: String?
     public var screenProblemKind: ScreenProblemKind?
+    public var isMultiScreenQuestion: Bool
     public var fullProblemContext: String?
     public var ttftMs: Int?
     public var totalMs: Int?
@@ -30,6 +31,7 @@ public struct AnswerCardModel: Identifiable, Sendable, Equatable {
         wasCorrectedByCandidate: Bool = false,
         screenCaptureBadge: String? = nil,
         screenProblemKind: ScreenProblemKind? = nil,
+        isMultiScreenQuestion: Bool = false,
         fullProblemContext: String? = nil,
         ttftMs: Int? = nil,
         totalMs: Int? = nil,
@@ -46,6 +48,7 @@ public struct AnswerCardModel: Identifiable, Sendable, Equatable {
         self.wasCorrectedByCandidate = wasCorrectedByCandidate
         self.screenCaptureBadge = screenCaptureBadge
         self.screenProblemKind = screenProblemKind
+        self.isMultiScreenQuestion = isMultiScreenQuestion
         self.fullProblemContext = fullProblemContext
         self.ttftMs = ttftMs
         self.totalMs = totalMs
@@ -467,23 +470,25 @@ public final class InterviewSessionCoordinator: ObservableObject {
                     region: region
                 )
 
+                let effectiveMode = captured.effectiveMode
                 let analysis = try await Task.detached(priority: .userInitiated) {
-                    try ScreenProblemExtractor.analyze(cgImage: captured.image)
+                    try ScreenProblemExtractor.analyze(cgImage: captured.image, presetMode: effectiveMode)
                 }.value
 
                 guard let analysis else {
                     self.finishCard(
                         cardID,
-                        error: "No readable coding or SQL text found on \(captured.sourceLabel). Try adjusting the preset region or window."
+                        error: "No readable text found on \(captured.sourceLabel). Try adjusting the preset region or window."
                     )
                     return
                 }
 
                 if let idx = self.answers.firstIndex(where: { $0.id == cardID }) {
                     self.answers[idx].question = analysis.headline
-                    self.answers[idx].questionParts = [analysis.headline]
+                    self.answers[idx].questionParts = analysis.uniqueQuestions.isEmpty ? [analysis.headline] : analysis.uniqueQuestions
                     self.answers[idx].screenCaptureBadge = analysis.badgeLabel
                     self.answers[idx].screenProblemKind = analysis.kind
+                    self.answers[idx].isMultiScreenQuestion = analysis.isMultiQuestion
                     self.answers[idx].fullProblemContext = analysis.cleanedProblemText
                 }
 
@@ -509,7 +514,14 @@ public final class InterviewSessionCoordinator: ObservableObject {
                     analysis: analysis,
                     memory: self.memory
                 )
-                let maxTokens = max(560, self.settings.deepDiveMaxTokens)
+                let maxTokens: Int
+                if analysis.isMultiQuestion {
+                    maxTokens = min(1100, max(560, analysis.questionCount * 185))
+                } else if analysis.kind == .theory {
+                    maxTokens = max(280, self.settings.defaultMaxTokens + 60)
+                } else {
+                    maxTokens = max(560, self.settings.deepDiveMaxTokens)
+                }
                 self.streamIntoCard(cardID: cardID, messages: messages, maxTokens: maxTokens, append: false)
             } catch {
                 self.finishCard(cardID, error: error.localizedDescription)
@@ -533,8 +545,9 @@ public final class InterviewSessionCoordinator: ObservableObject {
                 windowBundleID: windowBundleID,
                 region: region
             )
+            let effectiveMode = captured.effectiveMode
             let analysis = try await Task.detached(priority: .userInitiated) {
-                try ScreenProblemExtractor.analyze(cgImage: captured.image)
+                try ScreenProblemExtractor.analyze(cgImage: captured.image, presetMode: effectiveMode)
             }.value
 
             if let analysis {
@@ -879,7 +892,16 @@ public final class InterviewSessionCoordinator: ObservableObject {
                     case .token(let delta, let ttft):
                         buffer.append(delta)
                         if let idx = self.answers.firstIndex(where: { $0.id == cardID }) {
-                            self.answers[idx].answerMarkdown = AnswerHumanizer.humanize(buffer, isFinal: false)
+                            if let screenKind = self.answers[idx].screenProblemKind {
+                                self.answers[idx].answerMarkdown = AnswerHumanizer.humanizeScreenAnswer(
+                                    buffer,
+                                    kind: screenKind,
+                                    isMultiQuestion: self.answers[idx].isMultiScreenQuestion,
+                                    isFinal: false
+                                )
+                            } else {
+                                self.answers[idx].answerMarkdown = AnswerHumanizer.humanize(buffer, isFinal: false)
+                            }
                             if let ttft {
                                 self.answers[idx].ttftMs = ttft
                                 self.lastTTFTMs = ttft
@@ -887,7 +909,16 @@ public final class InterviewSessionCoordinator: ObservableObject {
                         }
                     case .finished(_, let ttft, let totalMs):
                         if let idx = self.answers.firstIndex(where: { $0.id == cardID }) {
-                            self.answers[idx].answerMarkdown = AnswerHumanizer.humanize(buffer, isFinal: true)
+                            if let screenKind = self.answers[idx].screenProblemKind {
+                                self.answers[idx].answerMarkdown = AnswerHumanizer.humanizeScreenAnswer(
+                                    buffer,
+                                    kind: screenKind,
+                                    isMultiQuestion: self.answers[idx].isMultiScreenQuestion,
+                                    isFinal: true
+                                )
+                            } else {
+                                self.answers[idx].answerMarkdown = AnswerHumanizer.humanize(buffer, isFinal: true)
+                            }
                             self.answers[idx].isStreaming = false
                             self.answers[idx].ttftMs = ttft ?? self.answers[idx].ttftMs
                             self.answers[idx].totalMs = totalMs

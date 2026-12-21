@@ -67,15 +67,27 @@ public struct MarkdownSyntaxView: View {
 
     @ViewBuilder
     private func renderTextBlock(_ content: String) -> some View {
-        let lines = content.components(separatedBy: .newlines)
+        let lines = Self.collapseBlankLines(content.components(separatedBy: .newlines))
         VStack(alignment: .leading, spacing: 4) {
-            ForEach(Array(lines.enumerated()), id: \.offset) { _, rawLine in
+            ForEach(Array(lines.enumerated()), id: \.offset) { idx, rawLine in
                 let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
                 if trimmed.isEmpty {
-                    EmptyView()
+                    Spacer().frame(height: 6)
                 } else if trimmed == "---" {
                     Divider().background(Color.white.opacity(0.15))
                         .padding(.vertical, 2)
+                } else if let numbered = Self.parseNumberedItem(trimmed) {
+                    HStack(alignment: .top, spacing: 7) {
+                        Text("\(numbered.number).")
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                            .foregroundColor(Color(red: 0.36, green: 0.82, blue: 0.98))
+                            .frame(minWidth: 18, alignment: .trailing)
+                        inlineMarkdownText(numbered.body)
+                            .font(.system(size: 12.5))
+                            .foregroundColor(.white.opacity(0.94))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.top, idx > 0 && !lines[idx - 1].trimmingCharacters(in: .whitespaces).isEmpty ? 4 : 0)
                 } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
                     HStack(alignment: .top, spacing: 6) {
                         Text("•")
@@ -99,6 +111,35 @@ public struct MarkdownSyntaxView: View {
                 }
             }
         }
+    }
+
+    private static func collapseBlankLines(_ lines: [String]) -> [String] {
+        var result: [String] = []
+        var previousBlank = true
+        for line in lines {
+            let isBlank = line.trimmingCharacters(in: .whitespaces).isEmpty
+            if isBlank && previousBlank {
+                continue
+            }
+            result.append(isBlank ? "" : line)
+            previousBlank = isBlank
+        }
+        while result.last?.trimmingCharacters(in: .whitespaces).isEmpty == true {
+            result.removeLast()
+        }
+        return result
+    }
+
+    private static func parseNumberedItem(_ line: String) -> (number: String, body: String)? {
+        let pattern = #"^(?:\*\*)?(\d{1,2})[.)](?:\*\*)?\s+(.+)$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let ns = line as NSString
+        guard let match = regex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else {
+            return nil
+        }
+        let number = ns.substring(with: match.range(at: 1))
+        let body = ns.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespaces)
+        return (number, body)
     }
 
     private func inlineMarkdownText(_ source: String) -> Text {
