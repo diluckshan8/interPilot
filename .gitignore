@@ -1,0 +1,22 @@
+# Build & packaging outputs
+.build/
+build/
+*.dmg
+*.app
+*.dSYM
+
+# Cached external binaries and model weights (fetched by scripts/fetch_deps.sh)
+Vendor/
+
+# Copied third-party C headers
+Sources/CSherpaOnnx/include/sherpa-onnx/
+
+# Generated assets (re-creatable via scripts/generate_assets.swift)
+assets/AppIcon.iconset/
+assets/dmg_background@2x.png
+assets/dmg_background.tiff
+
+# macOS / IDE metadata
+.DS_Store
+.swiftpm/
+*.xcuserdata

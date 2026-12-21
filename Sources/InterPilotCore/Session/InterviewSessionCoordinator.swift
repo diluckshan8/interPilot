@@ -1,0 +1,761 @@
+import Foundation
+
+public struct AnswerCardModel: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public var question: String
+    public var questionParts: [String]
+    public var addedFactsCount: Int
+    public var answerMarkdown: String
+    public let timestamp: Date
+    public var isStreaming: Bool
+    public var isExpanded: Bool
+    public var wasCorrectedByCandidate: Bool
+    public var ttftMs: Int?
+    public var totalMs: Int?
+    public var errorText: String?
+
+    public init(
+        id: UUID = UUID(),
+        question: String,
+        questionParts: [String]? = nil,
+        addedFactsCount: Int = 0,
+        answerMarkdown: String = "",
+        timestamp: Date = Date(),
+        isStreaming: Bool = true,
+        isExpanded: Bool = false,
+        wasCorrectedByCandidate: Bool = false,
+        ttftMs: Int? = nil,
+        totalMs: Int? = nil,
+        errorText: String? = nil
+    ) {
+        self.id = id
+        self.question = question
+        self.questionParts = questionParts ?? [question]
+        self.addedFactsCount = addedFactsCount
+        self.answerMarkdown = answerMarkdown
+        self.timestamp = timestamp
+        self.isStreaming = isStreaming
+        self.isExpanded = isExpanded
+        self.wasCorrectedByCandidate = wasCorrectedByCandidate
+        self.ttftMs = ttftMs
+        self.totalMs = totalMs
+        self.errorText = errorText
+    }
+}
+
+public struct TranscriptEntry: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public let role: SpeakerRole
+    public let text: String
+    public let similarityScore: Float?
+    public let triggeredAnswer: Bool
+    public let timestamp: Date
+
+    public init(
+        id: UUID = UUID(),
+        role: SpeakerRole,
+        text: String,
+        similarityScore: Float? = nil,
+        triggeredAnswer: Bool = false,
+        timestamp: Date = Date()
+    ) {
+        self.id = id
+        self.role = role
+        self.text = text
+        self.similarityScore = similarityScore
+        self.triggeredAnswer = triggeredAnswer
+        self.timestamp = timestamp
+    }
+}
+
+@MainActor
+public final class InterviewSessionCoordinator: ObservableObject {
+    public let settings: AppSettings
+    public let voiceprintStore: VoiceprintStore
+    public let memory: RollingConversationMemory
+    public let questionDetector: QuestionDetector
+    public let whisper = WhisperTranscriber()
+    public let llamaServer = LlamaServerManager()
+    public let llmClient = LLMStreamingClient()
+
+    private var speakerVerifier: SpeakerVerifier?
+    private var enrolledVoiceprint: EnrolledVoiceprint?
+    private var audioPipeline: DualAudioPipeline?
+    private var activeGenerationTask: Task<Void, Never>?
+    private var voiceTestCapture: MicrophoneAudioCapture?
+    private final class VoiceTestState: @unchecked Sendable {
+        var buffer: [Float] = []
+        var lastEval: Date = .distantPast
+    }
+    private let voiceTestState = VoiceTestState()
+    private let voiceTestQueue = DispatchQueue(label: "com.local.interPilot.voiceTest")
+
+    private var latestInterviewerTranscript: String?
+    private var hasCandidateAnsweredSinceTopCard = false
+    private var lastInterviewerSegmentAt: Date = .distantPast
+    private var lastInterviewerRawText: String = ""
+
+    @Published public var isListening = false
+    @Published public var isStealthHidden = false
+    @Published public var isClickThrough = false
+    @Published public var isModelWarm = false
+    @Published public var modelStatusText = "Starting local engines…"
+    @Published public var activeAudioBackend = "Idle"
+    @Published public var micLevel: Float = 0
+    @Published public var systemLevel: Float = 0
+    @Published public var latestSimilarityScore: Float?
+    @Published public var latestMatchedRole: SpeakerRole?
+    @Published public var lastTTFTMs: Int?
+    @Published public var isEnrolled = false
+    @Published public var answers: [AnswerCardModel] = []
+    @Published public var transcriptEntries: [TranscriptEntry] = []
+    @Published public var partialTranscript: (role: SpeakerRole, text: String)?
+    @Published public var statusBanner: String?
+
+    // Voice test / Enrollment live calibration state
+    @Published public var liveTestSimilarity: Float = 0
+    @Published public var liveTestMicLevel: Float = 0
+    @Published public var isTestingVoice = false
+
+    public init(settings: AppSettings, voiceprintStore: VoiceprintStore = VoiceprintStore()) {
+        self.settings = settings
+        self.voiceprintStore = voiceprintStore
+        self.memory = RollingConversationMemory(maxRecentTurns: settings.maxRecentTurns)
+        self.questionDetector = QuestionDetector(dedupWindowSeconds: 10.0, similarityThreshold: 0.85)
+        self.reloadVoiceprint()
+    }
+
+    public func bootstrap() async {
+        modelStatusText = "Loading speaker & VAD…"
+        do {
+            speakerVerifier = try SpeakerVerifier()
+        } catch {
+            statusBanner = "Speaker verifier unavailable: \(error.localizedDescription)"
+        }
+
+        // Preload Whisper STT model in background
+        let variant = settings.selectedWhisperModel
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.whisper.preload(variant: variant)
+            } catch {
+                await MainActor.run {
+                    self.statusBanner = "Whisper warning: \(error.localizedDescription)"
+                }
+            }
+        }
+
+        await ensureLLMReady()
+    }
+
+    public func reloadVoiceprint() {
+        do {
+            enrolledVoiceprint = try voiceprintStore.load()
+            isEnrolled = enrolledVoiceprint != nil
+        } catch {
+            enrolledVoiceprint = nil
+            isEnrolled = false
+            statusBanner = "Failed to load voiceprint: \(error.localizedDescription)"
+        }
+    }
+
+    public func ensureLLMReady() async {
+        if settings.llmBackendMode == .localOllama {
+            modelStatusText = "Ollama (\(settings.ollamaModelName))"
+            isModelWarm = true
+            return
+        }
+
+        modelStatusText = "Warming Qwen2.5-Coder…"
+        isModelWarm = false
+        do {
+            _ = try await llamaServer.startIfNeeded()
+            isModelWarm = true
+            modelStatusText = "Model Warm"
+            statusBanner = nil
+        } catch {
+            isModelWarm = false
+            modelStatusText = "LLM Offline"
+            statusBanner = error.localizedDescription
+        }
+    }
+
+    public func restartLLMForBackendChange() async {
+        activeGenerationTask?.cancel()
+        if settings.llmBackendMode == .localOllama {
+            await llamaServer.stop()
+            await ensureLLMReady()
+        } else {
+            await ensureLLMReady()
+        }
+    }
+
+    public func reloadWhisperModel() async {
+        let variant = settings.selectedWhisperModel
+        do {
+            try await whisper.preload(variant: variant)
+            statusBanner = nil
+        } catch {
+            statusBanner = error.localizedDescription
+        }
+    }
+
+    public func toggleListening() {
+        if isListening {
+            Task { await stopListening() }
+        } else {
+            Task { await startListening() }
+        }
+    }
+
+    public func startListening() async {
+        guard !isListening else { return }
+        stopVoiceTest()
+
+        do {
+            try await whisper.preload(variant: settings.selectedWhisperModel)
+        } catch {
+            statusBanner = "Whisper model missing: \(error.localizedDescription)"
+        }
+
+        do {
+            let pipeline = try DualAudioPipeline(
+                speechThreshold: settings.vadSpeechThreshold,
+                silenceDurationMs: settings.vadSilenceDurationMs,
+                enableVoiceProcessing: settings.enableHardwareVoiceProcessing
+            )
+            pipeline.onLevels = { [weak self] mic, sys in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.micLevel = mic
+                    self.systemLevel = sys
+                }
+            }
+            pipeline.onStatusMessage = { [weak self] msg in
+                Task { @MainActor in
+                    self?.statusBanner = msg
+                }
+            }
+            pipeline.onSpeechSegment = { [weak self] event in
+                Task { await self?.processSpeechSegment(event) }
+            }
+            try await pipeline.start()
+            audioPipeline = pipeline
+            activeAudioBackend = pipeline.activeSystemBackend
+            isListening = true
+            statusBanner = nil
+        } catch {
+            isListening = false
+            activeAudioBackend = "Idle"
+            statusBanner = "Audio capture failed: \(error.localizedDescription)"
+        }
+    }
+
+    public func stopListening() async {
+        guard isListening else { return }
+        isListening = false
+        if let pipeline = audioPipeline {
+            await pipeline.stop()
+        }
+        audioPipeline = nil
+        activeAudioBackend = "Idle"
+        partialTranscript = nil
+        micLevel = 0
+        systemLevel = 0
+    }
+
+    public func shutdown() async {
+        activeGenerationTask?.cancel()
+        stopVoiceTest()
+        await stopListening()
+        await whisper.unload()
+        await llamaServer.stop()
+    }
+
+    public func clearMemory() {
+        activeGenerationTask?.cancel()
+        memory.clear()
+        questionDetector.clear()
+        answers.removeAll()
+        transcriptEntries.removeAll()
+        partialTranscript = nil
+        latestInterviewerTranscript = nil
+        hasCandidateAnsweredSinceTopCard = false
+        lastInterviewerSegmentAt = .distantPast
+        lastInterviewerRawText = ""
+    }
+
+    public func forceAnswerLatestInterviewer() {
+        if let text = latestInterviewerTranscript ?? memory.latestTurn(for: .interviewer)?.text,
+           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            _ = questionDetector.evaluate(text: text, forceTrigger: true)
+            triggerAnswerGeneration(for: text)
+            return
+        }
+
+        // If interviewer is mid-utterance, transcribe active speech snapshot immediately
+        if let activeSpeech = audioPipeline?.activeInterviewerSpeechSnapshot() {
+            Task {
+                if let text = try? await whisper.transcribe(samples16k: activeSpeech, isPartial: false),
+                   !text.isEmpty {
+                    handleFinalTranscript(
+                        role: .interviewer,
+                        text: text,
+                        similarityScore: nil,
+                        forceTrigger: true
+                    )
+                }
+            }
+        }
+    }
+
+    public func expandAnswer(id: UUID? = nil) {
+        let targetID = id ?? answers.first?.id
+        guard let targetID, let index = answers.firstIndex(where: { $0.id == targetID }) else { return }
+        let card = answers[index]
+        guard !card.answerMarkdown.isEmpty else { return }
+
+        let messages = PromptBuilder.buildDeepDiveMessages(
+            question: card.question,
+            previousAnswer: card.answerMarkdown,
+            memory: memory
+        )
+        answers[index].isStreaming = true
+        answers[index].isExpanded = true
+        answers[index].answerMarkdown += "\n\n---\n**Deep Dive:**\n\n"
+        streamIntoCard(cardID: targetID, messages: messages, maxTokens: settings.deepDiveMaxTokens, append: true)
+    }
+
+    // MARK: - Core Speech Routing Pipeline
+
+    private func processSpeechSegment(_ event: SpeechSegmentEvent) async {
+        // 1. Speaker verification via voiceprint cosine similarity
+        var similarity: Float?
+        if let verifier = speakerVerifier, let enrolled = enrolledVoiceprint {
+            if event.samples16k.count >= SpeakerVerifier.minimumSamples {
+                let embedding = await Task.detached(priority: .userInitiated) {
+                    verifier.extractEmbedding(samples16kMono: event.samples16k)
+                }.value
+                if let embedding {
+                    similarity = SpeakerVerifier.cosineSimilarity(embedding, enrolled.embedding)
+                }
+            }
+        }
+
+        // Software acoustic speaker-bleed guard when hardware VoiceProcessingIO is OFF (default).
+        // Prevents loud YouTube / call audio playing over speakers from polluting [Candidate] memory or triggering false repeats.
+        if event.source == .microphone,
+           !settings.enableHardwareVoiceProcessing,
+           (audioPipeline?.hasRecentSystemAudioActivity ?? false),
+           enrolledVoiceprint != nil,
+           let sim = similarity,
+           sim < max(0.20, settings.speakerSimilarityThreshold - 0.06) {
+            return
+        }
+
+        let recentMicOverlap = audioPipeline?.hasRecentMicActivity ?? false
+        let decision = SpeakerRouter.route(
+            source: event.source,
+            similarityScore: similarity,
+            threshold: settings.speakerSimilarityThreshold,
+            recentMicActivityOverlap: recentMicOverlap
+        )
+
+        latestSimilarityScore = similarity
+        latestMatchedRole = decision.role
+
+        // 2. Transcribe via preloaded Whisper with active domain context hint for multi-accent accuracy
+        let contextHint = latestInterviewerTranscript ?? memory.earlierTopicsSummary
+        guard let text = try? await whisper.transcribe(
+            samples16k: event.samples16k,
+            isPartial: event.isPartial,
+            contextHint: contextHint.isEmpty ? nil : contextHint
+        ),
+              !text.isEmpty else {
+            return
+        }
+
+        // Echo duplicate fallback when no voiceprint is enrolled yet and VoiceProcessingIO is OFF
+        if !event.isPartial,
+           event.source == .microphone,
+           !settings.enableHardwareVoiceProcessing,
+           enrolledVoiceprint == nil,
+           Date().timeIntervalSince(lastInterviewerSegmentAt) <= 1.2,
+           QuestionDetector.normalizedSimilarity(
+               QuestionDetector.normalize(text),
+               QuestionDetector.normalize(lastInterviewerRawText)
+           ) > 0.82 {
+            return
+        }
+
+        if event.isPartial {
+            partialTranscript = (role: decision.role, text: text)
+            return
+        }
+
+        partialTranscript = nil
+        handleFinalTranscript(
+            role: decision.role,
+            text: text,
+            similarityScore: similarity,
+            forceTrigger: false
+        )
+    }
+
+    public func handleFinalTranscript(
+        role: SpeakerRole,
+        text: String,
+        similarityScore: Float?,
+        forceTrigger: Bool
+    ) {
+        if role == .candidate {
+            let topAge = answers.first.map { Date().timeIntervalSince($0.timestamp) }
+            let intent = CandidateQuestionCorrectionDetector.evaluate(
+                candidateText: text,
+                topCardQuestion: answers.first?.question,
+                topCardAgeSeconds: topAge,
+                hasCandidateAnsweredSinceTopCard: hasCandidateAnsweredSinceTopCard
+            )
+            if case .correctedQuestion(let cleanQuestion, let replaceTopCard, _) = intent {
+                memory.correctLatestInterviewerTurn(
+                    with: cleanQuestion,
+                    systemPromptTokens: PromptBuilder.systemPromptTokenEstimate
+                )
+                latestInterviewerTranscript = cleanQuestion
+                questionDetector.recordTriggered(text: cleanQuestion)
+                hasCandidateAnsweredSinceTopCard = false
+                applyCandidateCorrectedQuestion(cleanQuestion, replaceTopCard: replaceTopCard)
+
+                let entry = TranscriptEntry(
+                    role: .candidate,
+                    text: "↻ Corrected Q: \(cleanQuestion)",
+                    similarityScore: similarityScore,
+                    triggeredAnswer: true
+                )
+                transcriptEntries.append(entry)
+                if transcriptEntries.count > 60 {
+                    transcriptEntries.removeFirst(transcriptEntries.count - 60)
+                }
+                return
+            }
+
+            hasCandidateAnsweredSinceTopCard = true
+            memory.append(
+                role: .candidate,
+                text: text,
+                similarityScore: similarityScore,
+                systemPromptTokens: PromptBuilder.systemPromptTokenEstimate
+            )
+            let entry = TranscriptEntry(
+                role: .candidate,
+                text: text,
+                similarityScore: similarityScore,
+                triggeredAnswer: false
+            )
+            transcriptEntries.append(entry)
+            if transcriptEntries.count > 60 {
+                transcriptEntries.removeFirst(transcriptEntries.count - 60)
+            }
+            return
+        }
+
+        // Interviewer utterance: check if this adds facts/constraints onto an unanswered active question
+        let gapSinceLastInterviewer = Date().timeIntervalSince(lastInterviewerSegmentAt)
+        lastInterviewerSegmentAt = Date()
+        lastInterviewerRawText = text
+
+        if !forceTrigger,
+           let topCard = answers.first,
+           case .mergeIntoActiveCard(let combinedQuestion, let updatedParts, let addedCount) = InterviewerContinuationMerger.evaluate(
+               newUtterance: text,
+               existingParts: topCard.questionParts,
+               timeSinceLastInterviewerPart: gapSinceLastInterviewer,
+               hasCandidateAnsweredSinceTopCard: hasCandidateAnsweredSinceTopCard
+           ) {
+            latestInterviewerTranscript = combinedQuestion
+            memory.correctLatestInterviewerTurn(
+                with: combinedQuestion,
+                systemPromptTokens: PromptBuilder.systemPromptTokenEstimate
+            )
+            questionDetector.recordTriggered(text: text)
+            questionDetector.recordTriggered(text: combinedQuestion)
+
+            let cardID = answers[0].id
+            answers[0].question = combinedQuestion
+            answers[0].questionParts = updatedParts
+            answers[0].addedFactsCount = addedCount
+            answers[0].answerMarkdown = ""
+            answers[0].isStreaming = true
+            answers[0].isExpanded = false
+            answers[0].ttftMs = nil
+            answers[0].totalMs = nil
+            answers[0].errorText = nil
+
+            let messages = PromptBuilder.buildAnswerMessages(question: combinedQuestion, memory: memory)
+            let reloadMaxTokens = min(340, settings.defaultMaxTokens + 60)
+            streamIntoCard(cardID: cardID, messages: messages, maxTokens: reloadMaxTokens, append: false)
+
+            let entry = TranscriptEntry(
+                role: .interviewer,
+                text: "+ Added: \(text)",
+                similarityScore: similarityScore,
+                triggeredAnswer: true
+            )
+            transcriptEntries.append(entry)
+            if transcriptEntries.count > 60 {
+                transcriptEntries.removeFirst(transcriptEntries.count - 60)
+            }
+            return
+        }
+
+        memory.append(
+            role: role,
+            text: text,
+            similarityScore: similarityScore,
+            systemPromptTokens: PromptBuilder.systemPromptTokenEstimate
+        )
+
+        var triggered = false
+        latestInterviewerTranscript = text
+        let eval = questionDetector.evaluate(text: text, forceTrigger: forceTrigger)
+        if eval.shouldTrigger {
+            triggered = true
+            hasCandidateAnsweredSinceTopCard = false
+            triggerAnswerGeneration(for: text)
+        }
+
+        let entry = TranscriptEntry(
+            role: role,
+            text: text,
+            similarityScore: similarityScore,
+            triggeredAnswer: triggered
+        )
+        transcriptEntries.append(entry)
+        if transcriptEntries.count > 60 {
+            transcriptEntries.removeFirst(transcriptEntries.count - 60)
+        }
+    }
+
+    private func applyCandidateCorrectedQuestion(_ cleanQuestion: String, replaceTopCard: Bool) {
+        if replaceTopCard, !answers.isEmpty {
+            let cardID = answers[0].id
+            answers[0].question = cleanQuestion
+            answers[0].questionParts = [cleanQuestion]
+            answers[0].addedFactsCount = 0
+            answers[0].wasCorrectedByCandidate = true
+            answers[0].answerMarkdown = ""
+            answers[0].isStreaming = true
+            answers[0].isExpanded = false
+            answers[0].ttftMs = nil
+            answers[0].totalMs = nil
+            answers[0].errorText = nil
+            let messages = PromptBuilder.buildAnswerMessages(question: cleanQuestion, memory: memory)
+            streamIntoCard(cardID: cardID, messages: messages, maxTokens: settings.defaultMaxTokens, append: false)
+        } else {
+            let card = AnswerCardModel(question: cleanQuestion, wasCorrectedByCandidate: true)
+            answers.insert(card, at: 0)
+            if answers.count > 25 {
+                answers.removeLast(answers.count - 25)
+            }
+            let messages = PromptBuilder.buildAnswerMessages(question: cleanQuestion, memory: memory)
+            streamIntoCard(cardID: card.id, messages: messages, maxTokens: settings.defaultMaxTokens, append: false)
+        }
+    }
+
+    private func triggerAnswerGeneration(for question: String) {
+        let card = AnswerCardModel(question: question)
+        answers.insert(card, at: 0) // Reverse-chronological: newest pinned at top
+        if answers.count > 25 {
+            answers.removeLast(answers.count - 25)
+        }
+
+        let messages = PromptBuilder.buildAnswerMessages(question: question, memory: memory)
+        streamIntoCard(cardID: card.id, messages: messages, maxTokens: settings.defaultMaxTokens, append: false)
+    }
+
+    private func streamIntoCard(cardID: UUID, messages: [ChatMessage], maxTokens: Int, append: Bool) {
+        activeGenerationTask?.cancel()
+
+        let mode = settings.llmBackendMode
+        let ollamaEndpoint = settings.ollamaEndpoint
+        let ollamaModel = settings.ollamaModelName
+        let temp = settings.temperature
+        let topP = settings.topP
+
+        activeGenerationTask = Task { [weak self] in
+            guard let self else { return }
+
+            let baseURL: URL
+            let modelParam: String?
+            let cachePrompt: Bool
+
+            if mode == .localOllama {
+                guard let parsed = URL(string: ollamaEndpoint) else {
+                    self.finishCard(cardID, error: "Invalid Ollama URL: \(ollamaEndpoint)")
+                    return
+                }
+                baseURL = parsed
+                modelParam = ollamaModel
+                cachePrompt = false
+            } else {
+                do {
+                    baseURL = try await self.llamaServer.startIfNeeded()
+                    self.isModelWarm = true
+                    self.modelStatusText = "Model Warm"
+                    modelParam = nil
+                    cachePrompt = true
+                } catch {
+                    self.finishCard(cardID, error: error.localizedDescription)
+                    return
+                }
+            }
+
+            do {
+                let stream = self.llmClient.streamChatCompletion(
+                    baseURL: baseURL,
+                    model: modelParam,
+                    messages: messages,
+                    maxTokens: maxTokens,
+                    temperature: temp,
+                    topP: topP,
+                    cachePrompt: cachePrompt
+                )
+
+                var buffer = append ? self.currentCardText(cardID) : ""
+                for try await event in stream {
+                    if Task.isCancelled { break }
+                    switch event {
+                    case .token(let delta, let ttft):
+                        buffer.append(delta)
+                        if let idx = self.answers.firstIndex(where: { $0.id == cardID }) {
+                            self.answers[idx].answerMarkdown = AnswerHumanizer.humanize(buffer, isFinal: false)
+                            if let ttft {
+                                self.answers[idx].ttftMs = ttft
+                                self.lastTTFTMs = ttft
+                            }
+                        }
+                    case .finished(_, let ttft, let totalMs):
+                        if let idx = self.answers.firstIndex(where: { $0.id == cardID }) {
+                            self.answers[idx].answerMarkdown = AnswerHumanizer.humanize(buffer, isFinal: true)
+                            self.answers[idx].isStreaming = false
+                            self.answers[idx].ttftMs = ttft ?? self.answers[idx].ttftMs
+                            self.answers[idx].totalMs = totalMs
+                            if let ttft {
+                                self.lastTTFTMs = ttft
+                            }
+                        }
+                    }
+                }
+                if let idx = self.answers.firstIndex(where: { $0.id == cardID }) {
+                    self.answers[idx].isStreaming = false
+                }
+            } catch {
+                self.finishCard(cardID, error: error.localizedDescription)
+            }
+        }
+    }
+
+    private func currentCardText(_ cardID: UUID) -> String {
+        answers.first(where: { $0.id == cardID })?.answerMarkdown ?? ""
+    }
+
+    private func finishCard(_ cardID: UUID, error: String?) {
+        guard let idx = answers.firstIndex(where: { $0.id == cardID }) else { return }
+        answers[idx].isStreaming = false
+        answers[idx].errorText = error
+    }
+
+    // MARK: - Voice Enrollment & Calibration Helpers
+
+    public func computeEmbeddingFromSamples(_ samples: [Float]) async -> [Float]? {
+        if speakerVerifier == nil {
+            speakerVerifier = try? SpeakerVerifier()
+        }
+        guard let verifier = speakerVerifier else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            verifier.extractEmbedding(samples16kMono: samples)
+        }.value
+    }
+
+    public func saveEnrolledEmbeddings(_ embeddings: [[Float]]) throws {
+        let centroid = VoiceprintStore.computeCentroid(embeddings: embeddings)
+        guard !centroid.isEmpty else {
+            throw VoiceprintStoreError.emptyEmbedding
+        }
+        try voiceprintStore.save(embedding: centroid, sampleCount: embeddings.count)
+        reloadVoiceprint()
+    }
+
+    public func startVoiceTest() {
+        guard !isTestingVoice else { return }
+        guard enrolledVoiceprint != nil else { return }
+        if speakerVerifier == nil {
+            speakerVerifier = try? SpeakerVerifier()
+        }
+        guard let verifier = speakerVerifier, let enrolled = enrolledVoiceprint else { return }
+
+        let capture = MicrophoneAudioCapture()
+        let testState = self.voiceTestState
+        self.voiceTestQueue.sync {
+            testState.buffer.removeAll()
+            testState.lastEval = .distantPast
+        }
+
+        capture.onSamples16k = { [weak self] samples, level in
+            guard let self else { return }
+            Task { @MainActor in
+                self.liveTestMicLevel = level
+            }
+            self.voiceTestQueue.async {
+                testState.buffer.append(contentsOf: samples)
+                let maxBuf = 24_000 // 1.5s sliding window
+                if testState.buffer.count > maxBuf {
+                    testState.buffer.removeFirst(testState.buffer.count - maxBuf)
+                }
+                let now = Date()
+                if testState.buffer.count >= SpeakerVerifier.minimumSamples,
+                   now.timeIntervalSince(testState.lastEval) >= 0.35 {
+                    testState.lastEval = now
+                    let window = testState.buffer
+                    if let emb = verifier.extractEmbedding(samples16kMono: window) {
+                        let sim = SpeakerVerifier.cosineSimilarity(emb, enrolled.embedding)
+                        Task { @MainActor in
+                            self.liveTestSimilarity = max(0, sim)
+                        }
+                    }
+                }
+            }
+        }
+
+        Task {
+            let ok = await MicrophoneAudioCapture.requestPermissionIfNeeded()
+            guard ok else { return }
+            do {
+                try capture.start()
+                voiceTestCapture = capture
+                isTestingVoice = true
+            } catch {
+                statusBanner = "Voice test mic error: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    public func stopVoiceTest() {
+        voiceTestCapture?.stop()
+        voiceTestCapture = nil
+        isTestingVoice = false
+        liveTestMicLevel = 0
+        let testState = self.voiceTestState
+        voiceTestQueue.async {
+            testState.buffer.removeAll()
+        }
+    }
+
+    public func applyVADSettings() {
+        audioPipeline?.reconfigureVAD(
+            speechThreshold: settings.vadSpeechThreshold,
+            silenceDurationMs: settings.vadSilenceDurationMs
+        )
+    }
+}

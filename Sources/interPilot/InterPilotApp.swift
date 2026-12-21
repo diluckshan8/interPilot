@@ -1,0 +1,192 @@
+import AppKit
+import InterPilotCore
+import SwiftUI
+
+@main
+struct InterPilotApp {
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory) // Menu-bar-only agent (matches LSUIElement = YES)
+        app.run()
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let settings = AppSettings.shared
+    private lazy var coordinator = InterviewSessionCoordinator(settings: settings)
+    private var overlayPanel: StealthOverlayPanel?
+    private var enrollmentWindow: NSWindow?
+    private var settingsWindow: NSWindow?
+    private var statusBarController: StatusBarController?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        ProcessInfo.processInfo.disableSuddenTermination() // Ensure applicationWillTerminate always stops llama-server
+        WindowStealthGuard.shared.install()
+        setupOverlayPanel()
+        setupMenuBar()
+        setupHotkeys()
+
+        Task {
+            await coordinator.bootstrap()
+            if !coordinator.isEnrolled {
+                showEnrollmentWizard()
+            }
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        GlobalHotkeyManager.shared.unregisterAll()
+        let semaphore = DispatchSemaphore(value: 0)
+        let coord = coordinator
+        Task {
+            await coord.shutdown()
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + 2.5)
+    }
+
+    private func setupOverlayPanel() {
+        let panel = StealthOverlayPanel(contentRect: NSRect(x: 0, y: 0, width: 470, height: 520))
+        let rootView = OverlayRootView(
+            coordinator: coordinator,
+            settings: settings,
+            onOpenEnrollment: { [weak self] in self?.showEnrollmentWizard() },
+            onOpenSettings: { [weak self] in self?.showSettings() },
+            onHideStealth: { [weak self] in self?.toggleStealthVisibility() },
+            onToggleClickThrough: { [weak self] in self?.toggleClickThrough() }
+        )
+        panel.contentView = NSHostingView(rootView: rootView)
+        panel.positionTopRightDefault()
+        WindowStealthGuard.shared.harden(panel)
+        panel.orderFrontRegardless()
+        overlayPanel = panel
+    }
+
+    private func setupMenuBar() {
+        statusBarController = StatusBarController(
+            coordinator: coordinator,
+            onToggleStealth: { [weak self] in self?.toggleStealthVisibility() },
+            onToggleClickThrough: { [weak self] in self?.toggleClickThrough() },
+            onOpenEnrollment: { [weak self] in self?.showEnrollmentWizard() },
+            onOpenSettings: { [weak self] in self?.showSettings() },
+            onQuit: { NSApp.terminate(nil) }
+        )
+    }
+
+    private func setupHotkeys() {
+        GlobalHotkeyManager.shared.registerAll { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .toggleStealth:
+                self.toggleStealthVisibility()
+            case .toggleListening:
+                self.coordinator.toggleListening()
+            case .forceAnswer, .forceAnswerKeypad:
+                self.coordinator.forceAnswerLatestInterviewer()
+            case .opacityDown:
+                self.settings.overlayOpacity = max(0.20, self.settings.overlayOpacity - 0.10)
+            case .opacityUp:
+                self.settings.overlayOpacity = min(1.00, self.settings.overlayOpacity + 0.10)
+            case .nudgeLeft:
+                self.overlayPanel?.nudge(dx: -24, dy: 0)
+            case .nudgeRight:
+                self.overlayPanel?.nudge(dx: 24, dy: 0)
+            case .nudgeUp:
+                self.overlayPanel?.nudge(dx: 0, dy: 24)
+            case .nudgeDown:
+                self.overlayPanel?.nudge(dx: 0, dy: -24)
+            case .toggleClickThrough:
+                self.toggleClickThrough()
+            case .clearMemory:
+                self.coordinator.clearMemory()
+            case .expandTopAnswer:
+                self.coordinator.expandAnswer()
+            }
+        }
+    }
+
+    private func toggleStealthVisibility() {
+        guard let panel = overlayPanel else { return }
+        if coordinator.isStealthHidden {
+            coordinator.isStealthHidden = false
+            WindowStealthGuard.shared.harden(panel)
+            panel.orderFrontRegardless()
+        } else {
+            coordinator.isStealthHidden = true
+            panel.orderOut(nil)
+            settingsWindow?.orderOut(nil)
+            enrollmentWindow?.orderOut(nil)
+        }
+    }
+
+    private func toggleClickThrough() {
+        coordinator.isClickThrough.toggle()
+        overlayPanel?.ignoresMouseEvents = coordinator.isClickThrough
+    }
+
+    private func showEnrollmentWizard() {
+        if let existing = enrollmentWindow {
+            WindowStealthGuard.shared.harden(existing)
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 500, height: 420),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Voice Enrollment Wizard"
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        window.contentView = NSHostingView(
+            rootView: VoiceEnrollmentWizardView(
+                coordinator: coordinator,
+                settings: settings,
+                onClose: { [weak window] in window?.orderOut(nil) }
+            )
+        )
+        window.center()
+        WindowStealthGuard.shared.harden(window)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        enrollmentWindow = window
+    }
+
+    private func showSettings() {
+        if let existing = settingsWindow {
+            WindowStealthGuard.shared.harden(existing)
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 520),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "interPilot Settings"
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        window.contentView = NSHostingView(
+            rootView: SettingsView(
+                coordinator: coordinator,
+                settings: settings,
+                onOpenEnrollment: { [weak self] in self?.showEnrollmentWizard() },
+                onClose: { [weak window] in window?.orderOut(nil) }
+            )
+        )
+        window.center()
+        WindowStealthGuard.shared.harden(window)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow = window
+    }
+}
