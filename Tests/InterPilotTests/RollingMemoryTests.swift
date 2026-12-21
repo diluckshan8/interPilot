@@ -60,4 +60,66 @@ struct RollingMemoryTests {
         #expect(memory.recentTurns.isEmpty)
         #expect(memory.earlierTopicsSummary.isEmpty)
     }
+
+    @Test("SessionCacheCleaner keeps URLCache at zero disk/memory and preserves voiceprint/settings")
+    func cacheCleanerPurgesTransientWithoutTouchingVoiceprint() throws {
+        SessionCacheCleaner.configureZeroDiskCaching()
+        #expect(URLCache.shared.memoryCapacity == 0)
+        #expect(URLCache.shared.diskCapacity == 0)
+
+        let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("ip_vp_keep_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let vpURL = tempRoot.appendingPathComponent("voiceprint.bin")
+        let store = VoiceprintStore(fileURL: vpURL)
+        try store.save(embedding: [0.5, 0.5, 0.5, 0.5], sampleCount: 3)
+
+        // Create a temporary app-prefixed cache file and verify purge removes it
+        let tempStale = FileManager.default.temporaryDirectory.appendingPathComponent("interPilot-stale-test-\(UUID().uuidString).tmp")
+        try Data("stale".utf8).write(to: tempStale)
+
+        SessionCacheCleaner.purgeTransientSessionData(isAppQuitting: false)
+        SessionCacheCleaner.purgeTransientSessionData(isAppQuitting: true)
+
+        #expect(!FileManager.default.fileExists(atPath: tempStale.path))
+        #expect(FileManager.default.fileExists(atPath: vpURL.path))
+        #expect(URLCache.shared.currentMemoryUsage == 0)
+    }
+
+    @MainActor
+    @Test("Coordinator clearMemory wipes all session state while preserving voiceprint and settings")
+    func coordinatorClearMemoryWipesSessionOnly() throws {
+        let suiteName = "com.local.interPilot.clearTest.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettings(defaults: defaults)
+        settings.speakerSimilarityThreshold = 0.52
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ip_coord_clear_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = VoiceprintStore(fileURL: tempDir.appendingPathComponent("voiceprint.bin"))
+        try store.save(embedding: [0.6, 0.8, 0.0, 0.0], sampleCount: 3)
+
+        let coordinator = InterviewSessionCoordinator(settings: settings, voiceprintStore: store)
+        coordinator.memory.append(role: .interviewer, text: "Explain Kafka rebalancing.")
+        coordinator.memory.append(role: .candidate, text: "Consumers coordinate via the group coordinator.")
+        coordinator.answers.append(AnswerCardModel(question: "Explain Kafka rebalancing.", answerMarkdown: "Direct answer.", isStreaming: false))
+        coordinator.transcriptEntries.append(TranscriptEntry(role: .interviewer, text: "Explain Kafka rebalancing.", triggeredAnswer: true))
+        coordinator.latestSimilarityScore = 0.65
+        coordinator.latestMatchedRole = .candidate
+        coordinator.lastTTFTMs = 82
+        coordinator.statusBanner = "Some warning"
+
+        coordinator.clearMemory()
+
+        #expect(coordinator.answers.isEmpty)
+        #expect(coordinator.transcriptEntries.isEmpty)
+        #expect(coordinator.memory.recentTurns.isEmpty)
+        #expect(coordinator.memory.earlierTopicsSummary.isEmpty)
+        #expect(coordinator.latestSimilarityScore == nil)
+        #expect(coordinator.latestMatchedRole == nil)
+        #expect(coordinator.lastTTFTMs == nil)
+        #expect(coordinator.statusBanner == nil)
+        #expect(coordinator.isEnrolled == true)
+        #expect(coordinator.settings.speakerSimilarityThreshold == 0.52)
+    }
 }

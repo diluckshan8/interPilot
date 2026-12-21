@@ -173,7 +173,7 @@ public final class QuestionDetector: @unchecked Sendable {
     public func clear() {
         lock.lock()
         defer { lock.unlock() }
-        recentTriggers.removeAll()
+        recentTriggers.removeAll(keepingCapacity: false)
     }
 
     private func pruneExpired(now: Date) {

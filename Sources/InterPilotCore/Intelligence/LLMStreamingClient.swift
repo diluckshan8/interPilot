@@ -34,6 +34,15 @@ public final class LLMStreamingClient: @unchecked Sendable {
         session.invalidateAndCancel()
     }
 
+    public func flushSessionBuffers() {
+        session.flush {}
+        URLCache.shared.removeAllCachedResponses()
+    }
+
+    public func invalidate() {
+        session.invalidateAndCancel()
+    }
+
     /// Strict offline guard: permits ONLY loopback addresses (`127.0.0.1`, `localhost`, `::1`).
     public static func validateLoopbackURL(_ url: URL) throws {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {

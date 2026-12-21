@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusBarController: StatusBarController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        SessionCacheCleaner.configureZeroDiskCaching()
         ProcessInfo.processInfo.disableSuddenTermination() // Ensure applicationWillTerminate always stops llama-server
         WindowStealthGuard.shared.install()
         setupOverlayPanel()
@@ -143,6 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         window.title = "Voice Enrollment Wizard"
         window.isReleasedWhenClosed = false
+        window.isRestorable = false
         window.level = .floating
         window.contentView = NSHostingView(
             rootView: VoiceEnrollmentWizardView(
@@ -174,6 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         window.title = "interPilot Settings"
         window.isReleasedWhenClosed = false
+        window.isRestorable = false
         window.level = .floating
         window.contentView = NSHostingView(
             rootView: SettingsView(

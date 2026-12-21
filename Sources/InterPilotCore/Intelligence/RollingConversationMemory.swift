@@ -113,8 +113,8 @@ public final class RollingConversationMemory: @unchecked Sendable {
     public func clear() {
         lock.lock()
         defer { lock.unlock() }
-        turns.removeAll()
-        summaryBullets.removeAll()
+        turns.removeAll(keepingCapacity: false)
+        summaryBullets.removeAll(keepingCapacity: false)
     }
 
     public func totalPromptTokens(systemPromptTokens: Int = 260) -> Int {

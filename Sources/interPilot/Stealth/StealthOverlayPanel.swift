@@ -25,6 +25,7 @@ public final class StealthOverlayPanel: NSPanel {
         self.titleVisibility = .hidden
         self.titlebarAppearsTransparent = true
         self.isReleasedWhenClosed = false
+        self.isRestorable = false
         self.animationBehavior = .none // Instant stealth hide/show with zero fade delay
     }
 

@@ -13,6 +13,11 @@ private func terminateManagedLlamaAtExit() {
     }
 }
 
+private func handleTerminationSignal(_ sig: Int32) {
+    terminateManagedLlamaAtExit()
+    Darwin._exit(0)
+}
+
 public enum LlamaServerError: Error, LocalizedError {
     case binaryNotFound
     case modelNotFound(String)
@@ -147,7 +152,30 @@ public actor LlamaServerManager {
         process = nil
         boundPort = nil
         isWarm = false
+        recentLogs.removeAll(keepingCapacity: false)
         gManagedLlamaPID = 0
+    }
+
+    /// Clears in-memory server logs and evicts stale conversation tokens from KV slot 0
+    /// while leaving the static system prompt warm for instant next-question TTFT.
+    public func clearSessionKVCache() async {
+        recentLogs.removeAll(keepingCapacity: false)
+        guard let proc = process, proc.isRunning, let url = baseURL else { return }
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+
+        var eraseReq = URLRequest(url: url.appendingPathComponent("slots/0"))
+        var components = URLComponents(url: eraseReq.url!, resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "action", value: "erase")]
+        if let finalURL = components?.url {
+            eraseReq.url = finalURL
+        }
+        eraseReq.httpMethod = "POST"
+        eraseReq.timeoutInterval = 1.5
+        _ = try? await session.data(for: eraseReq)
+
+        await warmSystemPromptKVCache(baseURL: url)
     }
 
     private func appendLog(_ chunk: String) {
@@ -239,5 +267,7 @@ public actor LlamaServerManager {
         guard !gInstalledExitHooks else { return }
         gInstalledExitHooks = true
         atexit(terminateManagedLlamaAtExit)
+        signal(SIGTERM, handleTerminationSignal)
+        signal(SIGINT, handleTerminationSignal)
     }
 }

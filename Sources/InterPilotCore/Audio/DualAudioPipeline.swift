@@ -173,6 +173,22 @@ public final class DualAudioPipeline: @unchecked Sendable {
         systemVADQueue.sync { systemVAD.currentActiveSpeech() }
     }
 
+    /// Clears queued audio and VAD state buffers without interrupting live capture streams.
+    public func resetSessionBuffers() {
+        micVADQueue.async { [weak self] in
+            self?.micVAD.reset()
+        }
+        systemVADQueue.async { [weak self] in
+            self?.systemVAD.reset()
+        }
+        micStateLock.lock()
+        lastMicSpeechTime = .distantPast
+        micStateLock.unlock()
+        sysStateLock.lock()
+        lastSystemAudioTime = .distantPast
+        sysStateLock.unlock()
+    }
+
     private func handleSystemSamples(_ samples: [Float], level: Float) {
         updateLevel(mic: nil, sys: level)
         if level > 0.10 {

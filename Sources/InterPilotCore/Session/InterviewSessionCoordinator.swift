@@ -266,24 +266,42 @@ public final class InterviewSessionCoordinator: ObservableObject {
     }
 
     public func shutdown() async {
-        activeGenerationTask?.cancel()
+        clearMemory(isAppQuitting: true)
         stopVoiceTest()
         await stopListening()
         await whisper.unload()
         await llamaServer.stop()
+        llmClient.invalidate()
+        SessionCacheCleaner.purgeTransientSessionData(isAppQuitting: true)
     }
 
-    public func clearMemory() {
+    public func clearMemory(isAppQuitting: Bool = false) {
         activeGenerationTask?.cancel()
+        activeGenerationTask = nil
         memory.clear()
         questionDetector.clear()
-        answers.removeAll()
-        transcriptEntries.removeAll()
+        answers.removeAll(keepingCapacity: false)
+        transcriptEntries.removeAll(keepingCapacity: false)
         partialTranscript = nil
         latestInterviewerTranscript = nil
         hasCandidateAnsweredSinceTopCard = false
         lastInterviewerSegmentAt = .distantPast
         lastInterviewerRawText = ""
+        latestSimilarityScore = nil
+        latestMatchedRole = nil
+        lastTTFTMs = nil
+        statusBanner = nil
+
+        audioPipeline?.resetSessionBuffers()
+        let testState = self.voiceTestState
+        voiceTestQueue.async {
+            testState.buffer.removeAll(keepingCapacity: false)
+        }
+        llmClient.flushSessionBuffers()
+        if !isAppQuitting {
+            Task { await self.llamaServer.clearSessionKVCache() }
+            SessionCacheCleaner.purgeTransientSessionData(isAppQuitting: false)
+        }
     }
 
     public func forceAnswerLatestInterviewer() {

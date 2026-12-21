@@ -190,10 +190,11 @@ public final class SileroVADProcessor: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if let vad {
+            SherpaOnnxVoiceActivityDetectorClear(vad)
             SherpaOnnxVoiceActivityDetectorReset(vad)
         }
-        pendingSamples.removeAll(keepingCapacity: true)
-        inProgressSamples.removeAll(keepingCapacity: true)
+        pendingSamples.removeAll(keepingCapacity: false)
+        inProgressSamples.removeAll(keepingCapacity: false)
         isCurrentlyInSpeech = false
         lastPartialEmitDate = .distantPast
     }
