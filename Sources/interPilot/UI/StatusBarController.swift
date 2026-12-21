@@ -8,6 +8,8 @@ public final class StatusBarController: NSObject {
     private let coordinator: InterviewSessionCoordinator
     private let onToggleStealth: () -> Void
     private let onToggleClickThrough: () -> Void
+    private let onCaptureScreen: () -> Void
+    private let onSelectScreenRegion: () -> Void
     private let onOpenEnrollment: () -> Void
     private let onOpenSettings: () -> Void
     private let onQuit: () -> Void
@@ -21,6 +23,8 @@ public final class StatusBarController: NSObject {
         coordinator: InterviewSessionCoordinator,
         onToggleStealth: @escaping () -> Void,
         onToggleClickThrough: @escaping () -> Void,
+        onCaptureScreen: @escaping () -> Void,
+        onSelectScreenRegion: @escaping () -> Void,
         onOpenEnrollment: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void,
         onQuit: @escaping () -> Void
@@ -28,6 +32,8 @@ public final class StatusBarController: NSObject {
         self.coordinator = coordinator
         self.onToggleStealth = onToggleStealth
         self.onToggleClickThrough = onToggleClickThrough
+        self.onCaptureScreen = onCaptureScreen
+        self.onSelectScreenRegion = onSelectScreenRegion
         self.onOpenEnrollment = onOpenEnrollment
         self.onOpenSettings = onOpenSettings
         self.onQuit = onQuit
@@ -41,33 +47,43 @@ public final class StatusBarController: NSObject {
 
     private func setupIcon() {
         guard let button = statusItem.button else { return }
-        let symbol = NSImage(systemSymbolName: "waveform.circle", accessibilityDescription: "interPilot")
+        let symbol = NSImage(systemSymbolName: "rectangle.split.2x1", accessibilityDescription: "Layout")
         symbol?.isTemplate = true
         button.image = symbol
-        button.toolTip = "interPilot"
+        button.toolTip = nil
     }
 
     private func setupMenu() {
         let menu = NSMenu()
 
-        let stealth = NSMenuItem(title: "Hide Overlay", action: #selector(handleToggleStealth), keyEquivalent: "h")
+        let stealth = NSMenuItem(title: "Hide Panel", action: #selector(handleToggleStealth), keyEquivalent: "h")
         stealth.keyEquivalentModifierMask = [.command, .shift]
         stealth.target = self
         stealthMenuItem = stealth
         menu.addItem(stealth)
 
-        let listen = NSMenuItem(title: "Start Listening", action: #selector(handleToggleListening), keyEquivalent: "l")
+        let listen = NSMenuItem(title: "Start Capture", action: #selector(handleToggleListening), keyEquivalent: "l")
         listen.keyEquivalentModifierMask = [.command, .shift]
         listen.target = self
         listeningMenuItem = listen
         menu.addItem(listen)
 
-        let force = NSMenuItem(title: "Force Answer Latest", action: #selector(handleForceAnswer), keyEquivalent: "\r")
+        let captureScreen = NSMenuItem(title: "Capture Preset Screen", action: #selector(handleCaptureScreen), keyEquivalent: "s")
+        captureScreen.keyEquivalentModifierMask = [.command, .shift]
+        captureScreen.target = self
+        menu.addItem(captureScreen)
+
+        let presetRegion = NSMenuItem(title: "Preset Screen Region…", action: #selector(handleSelectScreenRegion), keyEquivalent: "p")
+        presetRegion.keyEquivalentModifierMask = [.command, .shift]
+        presetRegion.target = self
+        menu.addItem(presetRegion)
+
+        let force = NSMenuItem(title: "Run Latest", action: #selector(handleForceAnswer), keyEquivalent: "\r")
         force.keyEquivalentModifierMask = [.command, .shift]
         force.target = self
         menu.addItem(force)
 
-        let expand = NSMenuItem(title: "Expand / Deep Dive", action: #selector(handleExpand), keyEquivalent: "d")
+        let expand = NSMenuItem(title: "Expand Details", action: #selector(handleExpand), keyEquivalent: "d")
         expand.keyEquivalentModifierMask = [.command, .shift]
         expand.target = self
         menu.addItem(expand)
@@ -78,24 +94,24 @@ public final class StatusBarController: NSObject {
         clickThroughMenuItem = clickThrough
         menu.addItem(clickThrough)
 
-        let clear = NSMenuItem(title: "Clear Memory / New Interview", action: #selector(handleClearMemory), keyEquivalent: "k")
+        let clear = NSMenuItem(title: "Clear Session", action: #selector(handleClearMemory), keyEquivalent: "k")
         clear.keyEquivalentModifierMask = [.command, .shift]
         clear.target = self
         menu.addItem(clear)
 
         menu.addItem(.separator())
 
-        let enroll = NSMenuItem(title: "Voice Enrollment Wizard…", action: #selector(handleEnrollment), keyEquivalent: "")
+        let enroll = NSMenuItem(title: "Voice Calibration…", action: #selector(handleEnrollment), keyEquivalent: "")
         enroll.target = self
         menu.addItem(enroll)
 
-        let settings = NSMenuItem(title: "Settings…", action: #selector(handleSettings), keyEquivalent: ",")
+        let settings = NSMenuItem(title: "Preferences…", action: #selector(handleSettings), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)
 
         menu.addItem(.separator())
 
-        let quit = NSMenuItem(title: "Quit interPilot", action: #selector(handleQuit), keyEquivalent: "q")
+        let quit = NSMenuItem(title: "Quit", action: #selector(handleQuit), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
 
@@ -106,18 +122,14 @@ public final class StatusBarController: NSObject {
         coordinator.$isListening
             .receive(on: RunLoop.main)
             .sink { [weak self] listening in
-                self?.listeningMenuItem?.title = listening ? "Pause Listening" : "Start Listening"
-                let name = listening ? "waveform.circle.fill" : "waveform.circle"
-                let img = NSImage(systemSymbolName: name, accessibilityDescription: "interPilot")
-                img?.isTemplate = true
-                self?.statusItem.button?.image = img
+                self?.listeningMenuItem?.title = listening ? "Pause Capture" : "Start Capture"
             }
             .store(in: &cancellables)
 
         coordinator.$isStealthHidden
             .receive(on: RunLoop.main)
             .sink { [weak self] hidden in
-                self?.stealthMenuItem?.title = hidden ? "Show Overlay" : "Hide Overlay"
+                self?.stealthMenuItem?.title = hidden ? "Show Panel" : "Hide Panel"
             }
             .store(in: &cancellables)
 
@@ -131,6 +143,8 @@ public final class StatusBarController: NSObject {
 
     @objc private func handleToggleStealth() { onToggleStealth() }
     @objc private func handleToggleListening() { coordinator.toggleListening() }
+    @objc private func handleCaptureScreen() { onCaptureScreen() }
+    @objc private func handleSelectScreenRegion() { onSelectScreenRegion() }
     @objc private func handleForceAnswer() { coordinator.forceAnswerLatestInterviewer() }
     @objc private func handleExpand() { coordinator.expandAnswer() }
     @objc private func handleToggleClickThrough() { onToggleClickThrough() }

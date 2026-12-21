@@ -5,17 +5,25 @@ public struct SettingsView: View {
     @ObservedObject var coordinator: InterviewSessionCoordinator
     @ObservedObject var settings: AppSettings
     public let onOpenEnrollment: () -> Void
+    public let onSelectScreenRegion: () -> Void
     public let onClose: () -> Void
+
+    @State private var displays: [ShareableDisplayOption] = []
+    @State private var windows: [ShareableWindowOption] = []
+    @State private var targetLoadError: String?
+    @State private var isLoadingTargets = false
 
     public init(
         coordinator: InterviewSessionCoordinator,
         settings: AppSettings,
         onOpenEnrollment: @escaping () -> Void,
+        onSelectScreenRegion: @escaping () -> Void,
         onClose: @escaping () -> Void
     ) {
         self.coordinator = coordinator
         self.settings = settings
         self.onOpenEnrollment = onOpenEnrollment
+        self.onSelectScreenRegion = onSelectScreenRegion
         self.onClose = onClose
     }
 
@@ -125,6 +133,110 @@ public struct SettingsView: View {
                 )
             }
 
+            Section("Preset Screen Capture (Coding & SQL — ⌘⇧S)") {
+                Picker("Target Mode", selection: $settings.screenPresetMode) {
+                    ForEach(ScreenCapturePresetMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+
+                HStack {
+                    Text("Active Preset")
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Text(settings.screenPresetSummary)
+                        .font(.system(size: 11, design: .monospaced))
+                        .lineLimit(1)
+                }
+
+                if settings.screenPresetMode == .display || settings.screenPresetMode == .region {
+                    Picker(
+                        "Display",
+                        selection: Binding(
+                            get: { settings.presetDisplayID },
+                            set: { newID in
+                                settings.presetDisplayID = newID
+                                if let match = displays.first(where: { $0.id == newID }) {
+                                    settings.presetDisplayName = match.name
+                                }
+                            }
+                        )
+                    ) {
+                        if displays.isEmpty {
+                            Text(settings.presetDisplayName.isEmpty ? "Main Display" : settings.presetDisplayName)
+                                .tag(settings.presetDisplayID)
+                        } else {
+                            ForEach(displays) { display in
+                                Text(display.name).tag(display.id)
+                            }
+                        }
+                    }
+                }
+
+                if settings.screenPresetMode == .window {
+                    Picker(
+                        "Application Window",
+                        selection: Binding(
+                            get: { settings.presetWindowID },
+                            set: { newID in
+                                settings.presetWindowID = newID
+                                if let win = windows.first(where: { $0.id == newID }) {
+                                    settings.presetWindowAppBundleID = win.appBundleID
+                                    settings.presetWindowAppName = win.appName
+                                    settings.presetWindowTitle = win.title
+                                }
+                            }
+                        )
+                    ) {
+                        if windows.isEmpty {
+                            Text(settings.presetWindowAppName.isEmpty ? "No open windows found" : settings.screenPresetSummary)
+                                .tag(settings.presetWindowID)
+                        } else {
+                            ForEach(windows) { win in
+                                Text(win.displayLabel).tag(win.id)
+                            }
+                        }
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Button(isLoadingTargets ? "Refreshing…" : "Refresh Targets") {
+                        Task { await refreshTargets() }
+                    }
+                    .disabled(isLoadingTargets)
+
+                    Button("Select Region… (⌘⇧P)") {
+                        onSelectScreenRegion()
+                    }
+
+                    Button("Test Preset OCR") {
+                        Task { await coordinator.testPresetScreenOCR() }
+                    }
+                }
+
+                if let err = targetLoadError {
+                    Text(err)
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.orange)
+                }
+
+                if let preview = coordinator.presetTestPreview {
+                    Text(preview)
+                        .font(.system(size: 10.2, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(6)
+                        .textSelection(.enabled)
+                        .padding(6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.primary.opacity(0.05))
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+
+                Text("Captures strictly in RAM via ScreenCaptureKit (excluding this overlay) and solves coding or SQL questions with Time & Space Complexity.")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+            }
+
             Section("Stealth Overlay") {
                 HStack {
                     Text("Overlay Opacity")
@@ -137,18 +249,23 @@ public struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     hotkeyRow("⌘⇧H", "Instant Stealth Hide / Show")
                     hotkeyRow("⌘⇧L", "Start / Pause Listening")
+                    hotkeyRow("⌘⇧S", "Capture Preset Screen (Coding / SQL)")
+                    hotkeyRow("⌘⇧P", "Select Preset Screen Region")
                     hotkeyRow("⌘⇧Enter", "Force Answer Latest Utterance")
                     hotkeyRow("⌘⇧[ / ]", "Decrease / Increase Opacity")
                     hotkeyRow("⌘⇧Arrows", "Nudge Overlay Position")
                     hotkeyRow("⌘⇧M", "Toggle Click-Through Mode")
                     hotkeyRow("⌘⇧D", "Expand / Deep Dive Top Answer")
-                    hotkeyRow("⌘⇧K", "Clear Memory / New Interview")
+                    hotkeyRow("⌘⇧K", "Clear Memory / New Session")
                 }
                 .padding(.top, 2)
             }
         }
         .formStyle(.grouped)
-        .frame(width: 480, height: 500)
+        .frame(width: 500, height: 600)
+        .onAppear {
+            Task { await refreshTargets() }
+        }
         .onDisappear {
             coordinator.stopVoiceTest()
         }
@@ -156,6 +273,33 @@ public struct SettingsView: View {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Done", action: onClose)
             }
+        }
+    }
+
+    private func refreshTargets() async {
+        isLoadingTargets = true
+        defer { isLoadingTargets = false }
+        do {
+            let targets = try await ScreenProblemCapturer.listTargets()
+            displays = targets.displays
+            windows = targets.windows
+            targetLoadError = nil
+
+            if settings.presetDisplayID == 0, let first = displays.first {
+                settings.presetDisplayID = first.id
+                settings.presetDisplayName = first.name
+            } else if let matched = displays.first(where: { $0.id == settings.presetDisplayID }) {
+                settings.presetDisplayName = matched.name
+            }
+
+            if settings.presetWindowID == 0, let firstWin = windows.first {
+                settings.presetWindowID = firstWin.id
+                settings.presetWindowAppBundleID = firstWin.appBundleID
+                settings.presetWindowAppName = firstWin.appName
+                settings.presetWindowTitle = firstWin.title
+            }
+        } catch {
+            targetLoadError = "Could not list displays/windows: \(error.localizedDescription)"
         }
     }
 

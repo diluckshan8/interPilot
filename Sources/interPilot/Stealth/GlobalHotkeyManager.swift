@@ -12,9 +12,11 @@ public enum GlobalHotkeyAction: UInt32, Sendable {
     case nudgeRight = 8          // ⌘⇧→
     case nudgeUp = 9             // ⌘⇧↑
     case nudgeDown = 10          // ⌘⇧↓
-    case toggleClickThrough = 11 // ⌘⇧M
-    case clearMemory = 12        // ⌘⇧K
-    case expandTopAnswer = 13    // ⌘⇧D
+    case toggleClickThrough = 11       // ⌘⇧M
+    case clearMemory = 12              // ⌘⇧K
+    case expandTopAnswer = 13          // ⌘⇧D
+    case capturePresetScreen = 14      // ⌘⇧S
+    case selectScreenPresetRegion = 15 // ⌘⇧P
 }
 
 @MainActor
@@ -86,7 +88,9 @@ public final class GlobalHotkeyManager {
             (.nudgeDown, kVK_DownArrow),
             (.toggleClickThrough, kVK_ANSI_M),
             (.clearMemory, kVK_ANSI_K),
-            (.expandTopAnswer, kVK_ANSI_D)
+            (.expandTopAnswer, kVK_ANSI_D),
+            (.capturePresetScreen, kVK_ANSI_S),
+            (.selectScreenPresetRegion, kVK_ANSI_P)
         ]
 
         for (action, keyCode) in bindings {

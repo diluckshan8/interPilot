@@ -35,6 +35,6 @@
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>interPilot captures incoming call audio locally via Core Audio Process Taps so interviewer questions can be transcribed offline.</string>
 	<key>NSScreenCaptureUsageDescription</key>
-	<string>interPilot uses ScreenCaptureKit audio-only fallback when Core Audio Process Taps are unavailable.</string>
+	<string>interPilot captures your preset screen or window locally on demand to read coding and SQL problems offline, and provides audio-only fallback when Core Audio Process Taps are unavailable.</string>
 </dict>
 </plist>

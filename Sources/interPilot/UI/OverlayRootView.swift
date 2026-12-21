@@ -4,6 +4,7 @@ import SwiftUI
 public struct OverlayRootView: View {
     @ObservedObject var coordinator: InterviewSessionCoordinator
     @ObservedObject var settings: AppSettings
+    public let onCaptureScreen: () -> Void
     public let onOpenEnrollment: () -> Void
     public let onOpenSettings: () -> Void
     public let onHideStealth: () -> Void
@@ -12,6 +13,7 @@ public struct OverlayRootView: View {
     public init(
         coordinator: InterviewSessionCoordinator,
         settings: AppSettings,
+        onCaptureScreen: @escaping () -> Void,
         onOpenEnrollment: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void,
         onHideStealth: @escaping () -> Void,
@@ -19,6 +21,7 @@ public struct OverlayRootView: View {
     ) {
         self.coordinator = coordinator
         self.settings = settings
+        self.onCaptureScreen = onCaptureScreen
         self.onOpenEnrollment = onOpenEnrollment
         self.onOpenSettings = onOpenSettings
         self.onHideStealth = onHideStealth
@@ -131,6 +134,11 @@ public struct OverlayRootView: View {
                 action: { coordinator.toggleListening() }
             )
             headerButton(
+                symbol: "viewfinder",
+                help: "Capture Preset Screen for Coding / SQL (⌘⇧S)",
+                action: onCaptureScreen
+            )
+            headerButton(
                 symbol: "bolt.fill",
                 help: "Force Answer Latest Interviewer Utterance (⌘⇧Enter)",
                 action: { coordinator.forceAnswerLatestInterviewer() }
@@ -191,9 +199,9 @@ public struct OverlayRootView: View {
         HStack(spacing: 8) {
             Text("⌘⇧H Hide")
             Text("⌘⇧L Listen")
+            Text("⌘⇧S Screen")
             Text("⌘⇧↵ Force")
             Text("⌘⇧M Pass-Thru")
-            Text("⌘⇧[ ] α")
             Spacer()
             Text(coordinator.activeAudioBackend)
                 .foregroundColor(.white.opacity(0.38))

@@ -30,7 +30,8 @@ I also wanted four practical behaviors that existing tools got wrong:
 - **Candidate repeat correction:** If you miss a question and repeat or clarify it out loud, `CandidateQuestionCorrectionDetector` recognizes the clarification, replaces the active question in place, shows a `Corrected` badge, and re-streams the answer. Normal declarative answers stay ignored.
 - **Interviewer add-on reload:** If an interviewer adds scale figures, constraints, or a follow-up clause within 25 seconds before you start answering, `InterviewerContinuationMerger` appends it to the active question, shows a `+N Fact(s)` badge, cancels the partial stream, and generates one cohesive answer for the combined prompt.
 - **Local Metal LLM with humanised output:** Bundles `llama-server` and `Qwen2.5-Coder-1.5B-Instruct (Q4_K_M)` on a local ephemeral loopback port (`-ngl 99 -fa on -c 4096`). Measured warm time-to-first-token on an 8 GB Apple M2 is `71 ms` to `105 ms`. Both `PromptBuilder` and the real-time `AnswerHumanizer` filter remove em-dashes, AI clichés, and filler while leaving code blocks and API names intact.
-- **Stealth floating overlay:** Menu-bar agent (`LSUIElement = YES`) with a borderless, non-activating `NSPanel`. Every panel, settings window, sheet, and popover sets `sharingType = .none` and `.ignoresCycle`.
+- **Stealth floating overlay:** Menu-bar agent (`LSUIElement = YES`) with a borderless, non-activating `NSPanel`. The top bar uses a static, generic split-window symbol (`rectangle.split.2x1`) with no app tooltip or interview labels in the dropdown menu, so nothing stands out during screen sharing. Every panel, selector, settings window, sheet, and popover sets `sharingType = .none` and `.ignoresCycle`.
+- **Preset screen capture for coding and SQL (`⌘⇧S` / `⌘⇧P`):** Preset a full display, a specific app window (browser, LeetCode, CoderPad, DBeaver), or a dragged screen region beforehand (`⌘⇧P` draws a stealth selection overlay). Pressing `⌘⇧S` captures strictly in memory via `ScreenCaptureKit` (excluding `interPilot` windows), runs offline Apple `Vision` OCR with two-pane and table-row reconstruction, classifies Coding vs SQL, and streams a simple solution with both Time Complexity and Space Complexity into the same overlay feed while keeping compact problem context in rolling memory.
 
 ## How the pipeline works
 
@@ -61,12 +62,14 @@ flowchart LR
 | --- | --- |
 | `⌘⇧H` | Hide or show the overlay and auxiliary windows immediately |
 | `⌘⇧L` | Start or pause live listening |
+| `⌘⇧S` | Capture preset screen and solve coding or SQL problem with Time & Space Complexity |
+| `⌘⇧P` | Drag to preset a screen capture region (stealth overlay) |
 | `⌘⇧Enter` | Force an answer from the latest interviewer utterance |
 | `⌘⇧D` | Expand the top answer with a deeper pass |
 | `⌘⇧[` / `⌘⇧]` | Lower or raise overlay opacity (`20%` to `100%`) |
 | `⌘⇧Arrows` | Nudge overlay position without stealing focus |
 | `⌘⇧M` | Toggle click-through mode (`ignoresMouseEvents`) |
-| `⌘⇧K` | Clear rolling memory and start a new interview |
+| `⌘⇧K` | Clear rolling memory and start a new session |
 
 ## Requirements
 
@@ -114,7 +117,7 @@ You can also point **Settings -> Local LLM Backend** at an existing local Ollama
 Grant these in **System Settings -> Privacy & Security**:
 
 1. **Microphone** for voiceprint enrollment and `[Candidate]` context capture.
-2. **Screen & System Audio Recording** for Core Audio Process Taps and `ScreenCaptureKit` fallback.
+2. **Screen & System Audio Recording** for Core Audio Process Taps, `ScreenCaptureKit` audio fallback, and on-demand preset screen capture (`⌘⇧S`).
 3. **Accessibility** (optional; Carbon hotkeys work without it on most setups).
 
 Before a real call, check four things:

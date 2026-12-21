@@ -109,4 +109,83 @@ Expand on the previous interviewer question with senior-level nuance: failure mo
         messages.append(ChatMessage(role: "user", content: deepDiveInstruction))
         return messages
     }
+
+    public static let screenProblemSystemPrompt: String = """
+You are a real-time coding and SQL interview copilot. Read the OCR-extracted problem text carefully, ignore minor OCR artifacts, and give the simplest correct solution that is easy to explain aloud.
+
+Humanised writing rules (strict):
+- Plain, clear, neutral senior-engineer tone. No greetings, filler, or slang.
+- Short sentences (under 22 words). One idea per sentence.
+- NEVER use em-dashes (—). Use commas, colons, or hyphens.
+- NEVER use AI-tell words: delve, underscore, intricate, pivotal, crucial, paramount, showcase, foster, leverage, utilize, seamless, cutting-edge, groundbreaking, holistic, paradigm, realm, serves as, in order to.
+- Always include BOTH Time Complexity and Space Complexity with a brief plain-English reason.
+
+Output format (follow exactly):
+**Simple Approach:** <1-2 plain sentences explaining the core idea clearly>
+
+```<language>
+<clean, complete, minimal solution matching exact signature or table/column names>
+```
+
+**How It Works:**
+- <short plain-English step 1>
+- <short plain-English step 2>
+- <short plain-English step 3>
+
+**Complexity:**
+- **Time Complexity:** `O(...)` - <simple reason tied to loop, sort, hash lookup, or scan/join>
+- **Space Complexity:** `O(...)` - <simple reason tied to extra map, buffer, stack, or temp table>
+"""
+
+    public static let screenDeepDiveInstruction: String = """
+Expand on this coding or SQL solution with edge cases (nulls, duplicates, empty input, ties, overflow), an alternative trade-off (for example brute force vs optimal or CTE vs window function), and any relevant index or memory optimization. Keep sentences short, plain, and free of em-dashes or filler. Re-state Time Complexity and Space Complexity for the alternative if different.
+"""
+
+    public static func buildScreenProblemMessages(
+        analysis: ScreenProblemAnalysis,
+        memory: RollingConversationMemory
+    ) -> [ChatMessage] {
+        let langHint = analysis.kind == .sql ? analysis.detectedLanguage : analysis.detectedLanguage
+        let taskInstruction: String
+        if analysis.kind == .sql {
+            taskInstruction = """
+Solve this SQL question using exact table and column names from the prompt (dialect: \(langHint)). Explain the query simply and give Time Complexity and Space Complexity based on row count N (and index or sort/partition cost).
+
+Problem text (OCR):
+\(analysis.cleanedProblemText)
+"""
+        } else {
+            taskInstruction = """
+Solve this coding question in \(langHint) (match the starter signature if visible). Write simple, readable code, explain how it works in 2-3 short bullets, and give Time Complexity and Space Complexity.
+
+Problem text (OCR):
+\(analysis.cleanedProblemText)
+"""
+        }
+
+        let snapshot = memory.snapshot()
+        var userContent = taskInstruction
+        if !snapshot.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            userContent += "\n\nEarlier context (use only if relevant):\n\(snapshot.summary)"
+        }
+
+        return [
+            ChatMessage(role: "system", content: screenProblemSystemPrompt),
+            ChatMessage(role: "user", content: userContent)
+        ]
+    }
+
+    public static func buildScreenDeepDiveMessages(
+        problemContext: String,
+        kind: ScreenProblemKind,
+        previousAnswer: String
+    ) -> [ChatMessage] {
+        let kindLabel = kind == .sql ? "SQL" : "coding"
+        return [
+            ChatMessage(role: "system", content: screenProblemSystemPrompt),
+            ChatMessage(role: "user", content: "Solve this \(kindLabel) question:\n\(problemContext)"),
+            ChatMessage(role: "assistant", content: previousAnswer),
+            ChatMessage(role: "user", content: screenDeepDiveInstruction)
+        ]
+    }
 }

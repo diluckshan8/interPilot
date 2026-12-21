@@ -33,10 +33,12 @@ let package = Package(
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("CoreAudio"),
+                .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreML"),
                 .linkedFramework("Metal"),
                 .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("Vision"),
                 .unsafeFlags([
                     "-L\(sherpaLibDir)",
                     "-lsherpa-onnx-c-api",

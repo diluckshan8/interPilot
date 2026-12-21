@@ -11,6 +11,9 @@ public struct AnswerCardModel: Identifiable, Sendable, Equatable {
     public var isStreaming: Bool
     public var isExpanded: Bool
     public var wasCorrectedByCandidate: Bool
+    public var screenCaptureBadge: String?
+    public var screenProblemKind: ScreenProblemKind?
+    public var fullProblemContext: String?
     public var ttftMs: Int?
     public var totalMs: Int?
     public var errorText: String?
@@ -25,6 +28,9 @@ public struct AnswerCardModel: Identifiable, Sendable, Equatable {
         isStreaming: Bool = true,
         isExpanded: Bool = false,
         wasCorrectedByCandidate: Bool = false,
+        screenCaptureBadge: String? = nil,
+        screenProblemKind: ScreenProblemKind? = nil,
+        fullProblemContext: String? = nil,
         ttftMs: Int? = nil,
         totalMs: Int? = nil,
         errorText: String? = nil
@@ -38,6 +44,9 @@ public struct AnswerCardModel: Identifiable, Sendable, Equatable {
         self.isStreaming = isStreaming
         self.isExpanded = isExpanded
         self.wasCorrectedByCandidate = wasCorrectedByCandidate
+        self.screenCaptureBadge = screenCaptureBadge
+        self.screenProblemKind = screenProblemKind
+        self.fullProblemContext = fullProblemContext
         self.ttftMs = ttftMs
         self.totalMs = totalMs
         self.errorText = errorText
@@ -121,6 +130,10 @@ public final class InterviewSessionCoordinator: ObservableObject {
     @Published public var liveTestSimilarity: Float = 0
     @Published public var liveTestMicLevel: Float = 0
     @Published public var isTestingVoice = false
+
+    // Preset screen capture state
+    @Published public var isCapturingScreen = false
+    @Published public var presetTestPreview: String?
 
     public init(settings: AppSettings, voiceprintStore: VoiceprintStore = VoiceprintStore()) {
         self.settings = settings
@@ -353,6 +366,7 @@ public final class InterviewSessionCoordinator: ObservableObject {
         latestMatchedRole = nil
         lastTTFTMs = nil
         statusBanner = nil
+        presetTestPreview = nil
 
         audioPipeline?.resetSessionBuffers()
         let testState = self.voiceTestState
@@ -396,15 +410,145 @@ public final class InterviewSessionCoordinator: ObservableObject {
         let card = answers[index]
         guard !card.answerMarkdown.isEmpty else { return }
 
-        let messages = PromptBuilder.buildDeepDiveMessages(
-            question: card.question,
-            previousAnswer: card.answerMarkdown,
-            memory: memory
-        )
+        let messages: [ChatMessage]
+        if let problemContext = card.fullProblemContext, !problemContext.isEmpty {
+            messages = PromptBuilder.buildScreenDeepDiveMessages(
+                problemContext: problemContext,
+                kind: card.screenProblemKind ?? .coding,
+                previousAnswer: card.answerMarkdown
+            )
+        } else {
+            messages = PromptBuilder.buildDeepDiveMessages(
+                question: card.question,
+                previousAnswer: card.answerMarkdown,
+                memory: memory
+            )
+        }
         answers[index].isStreaming = true
         answers[index].isExpanded = true
         answers[index].answerMarkdown += "\n\n---\n**Deep Dive:**\n\n"
         streamIntoCard(cardID: targetID, messages: messages, maxTokens: settings.deepDiveMaxTokens, append: true)
+    }
+
+    // MARK: - Preset Screen Capture & Solve (Coding / SQL)
+
+    public func captureAndSolvePresetScreen() {
+        guard !isCapturingScreen else { return }
+        isCapturingScreen = true
+
+        let presetMode = settings.screenPresetMode
+        let displayID = settings.presetDisplayID
+        let windowID = settings.presetWindowID
+        let windowBundleID = settings.presetWindowAppBundleID
+        let region = settings.presetRegion
+        let presetLabel = settings.screenPresetSummary
+
+        let placeholder = AnswerCardModel(
+            question: "Capturing \(presetLabel)…",
+            isStreaming: true,
+            screenCaptureBadge: "Screen"
+        )
+        let cardID = placeholder.id
+        answers.insert(placeholder, at: 0)
+        if answers.count > 25 {
+            answers.removeLast(answers.count - 25)
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isCapturingScreen = false }
+
+            do {
+                let captured = try await ScreenProblemCapturer.captureCGImage(
+                    presetMode: presetMode,
+                    displayID: displayID,
+                    windowID: windowID,
+                    windowBundleID: windowBundleID,
+                    region: region
+                )
+
+                let analysis = try await Task.detached(priority: .userInitiated) {
+                    try ScreenProblemExtractor.analyze(cgImage: captured.image)
+                }.value
+
+                guard let analysis else {
+                    self.finishCard(
+                        cardID,
+                        error: "No readable coding or SQL text found on \(captured.sourceLabel). Try adjusting the preset region or window."
+                    )
+                    return
+                }
+
+                if let idx = self.answers.firstIndex(where: { $0.id == cardID }) {
+                    self.answers[idx].question = analysis.headline
+                    self.answers[idx].questionParts = [analysis.headline]
+                    self.answers[idx].screenCaptureBadge = analysis.badgeLabel
+                    self.answers[idx].screenProblemKind = analysis.kind
+                    self.answers[idx].fullProblemContext = analysis.cleanedProblemText
+                }
+
+                self.hasCandidateAnsweredSinceTopCard = false
+                self.memory.append(
+                    role: .interviewer,
+                    text: analysis.memorySummaryText,
+                    similarityScore: nil,
+                    systemPromptTokens: PromptBuilder.systemPromptTokenEstimate
+                )
+                let entry = TranscriptEntry(
+                    role: .interviewer,
+                    text: "[\(analysis.badgeLabel)] \(analysis.headline)",
+                    similarityScore: nil,
+                    triggeredAnswer: true
+                )
+                self.transcriptEntries.append(entry)
+                if self.transcriptEntries.count > 60 {
+                    self.transcriptEntries.removeFirst(self.transcriptEntries.count - 60)
+                }
+
+                let messages = PromptBuilder.buildScreenProblemMessages(
+                    analysis: analysis,
+                    memory: self.memory
+                )
+                let maxTokens = max(560, self.settings.deepDiveMaxTokens)
+                self.streamIntoCard(cardID: cardID, messages: messages, maxTokens: maxTokens, append: false)
+            } catch {
+                self.finishCard(cardID, error: error.localizedDescription)
+            }
+        }
+    }
+
+    public func testPresetScreenOCR() async {
+        presetTestPreview = "Capturing…"
+        let presetMode = settings.screenPresetMode
+        let displayID = settings.presetDisplayID
+        let windowID = settings.presetWindowID
+        let windowBundleID = settings.presetWindowAppBundleID
+        let region = settings.presetRegion
+
+        do {
+            let captured = try await ScreenProblemCapturer.captureCGImage(
+                presetMode: presetMode,
+                displayID: displayID,
+                windowID: windowID,
+                windowBundleID: windowBundleID,
+                region: region
+            )
+            let analysis = try await Task.detached(priority: .userInitiated) {
+                try ScreenProblemExtractor.analyze(cgImage: captured.image)
+            }.value
+
+            if let analysis {
+                let previewLines = analysis.cleanedProblemText
+                    .components(separatedBy: .newlines)
+                    .prefix(5)
+                    .joined(separator: "\n")
+                presetTestPreview = "[\(analysis.badgeLabel) • \(analysis.detectedLanguage)] from \(captured.sourceLabel)\n\(previewLines)"
+            } else {
+                presetTestPreview = "Captured \(captured.sourceLabel), but no readable text was detected."
+            }
+        } catch {
+            presetTestPreview = "Error: \(error.localizedDescription)"
+        }
     }
 
     // MARK: - Core Speech Routing Pipeline
@@ -529,7 +673,8 @@ public final class InterviewSessionCoordinator: ObservableObject {
                 latestInterviewerTranscript = cleanQuestion
                 questionDetector.recordTriggered(text: cleanQuestion)
                 hasCandidateAnsweredSinceTopCard = false
-                applyCandidateCorrectedQuestion(cleanQuestion, replaceTopCard: replaceTopCard)
+                let canReplaceTopCard = replaceTopCard && (answers.first?.screenCaptureBadge == nil)
+                applyCandidateCorrectedQuestion(cleanQuestion, replaceTopCard: canReplaceTopCard)
 
                 let entry = TranscriptEntry(
                     role: .candidate,
@@ -571,6 +716,7 @@ public final class InterviewSessionCoordinator: ObservableObject {
 
         if !forceTrigger,
            let topCard = answers.first,
+           topCard.screenCaptureBadge == nil,
            case .mergeIntoActiveCard(let combinedQuestion, let updatedParts, let addedCount) = InterviewerContinuationMerger.evaluate(
                newUtterance: text,
                existingParts: topCard.questionParts,

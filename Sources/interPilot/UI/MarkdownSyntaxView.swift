@@ -152,7 +152,7 @@ public struct MarkdownSyntaxView: View {
         return blocks
     }
 
-    private static let keywordsPattern = #"\b(public|private|protected|class|interface|record|static|final|void|return|new|if|else|for|while|try|catch|throws|throw|async|await|import|from|def|lambda|yield|const|let|var|function|export|default|switch|case|SELECT|FROM|WHERE|JOIN|INNER|LEFT|RIGHT|GROUP|ORDER|BY|LIMIT|INSERT|UPDATE|DELETE|CREATE|INDEX|ON|AS|AND|OR|NOT|NULL|TRUE|FALSE|EXPLAIN|ANALYZE|WITH)\b"#
+    private static let keywordsPattern = #"\b(public|private|protected|class|interface|record|static|final|void|return|new|if|else|elif|for|while|try|catch|except|finally|throws|throw|async|await|import|from|def|lambda|yield|const|let|var|function|export|default|switch|case|break|continue|SELECT|DISTINCT|FROM|WHERE|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|GROUP|ORDER|BY|HAVING|LIMIT|OFFSET|UNION|ALL|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|INDEX|ON|AS|AND|OR|NOT|IN|IS|NULL|TRUE|FALSE|CASE|WHEN|THEN|ELSE|END|COALESCE|COUNT|SUM|AVG|MIN|MAX|OVER|PARTITION|ROW_NUMBER|RANK|DENSE_RANK|LAG|LEAD|EXPLAIN|ANALYZE|WITH|EXISTS|BETWEEN|LIKE|ILIKE)\b"#
 
     private static func highlight(code: String, language: String) -> AttributedString {
         var attr = AttributedString(code)

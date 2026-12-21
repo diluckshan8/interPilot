@@ -28,6 +28,16 @@ public struct AnswerCardView: View {
 
                 Spacer()
 
+                if let screenBadge = card.screenCaptureBadge {
+                    Text(screenBadge)
+                        .font(.system(size: 8.8, weight: .semibold))
+                        .foregroundColor(Color(red: 0.72, green: 0.65, blue: 1.0))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color(red: 0.72, green: 0.65, blue: 1.0).opacity(0.18))
+                        .clipShape(Capsule())
+                }
+
                 if card.addedFactsCount > 0 {
                     Text("+\(card.addedFactsCount) \(card.addedFactsCount == 1 ? "Fact" : "Facts")")
                         .font(.system(size: 8.8, weight: .semibold))
@@ -68,7 +78,11 @@ public struct AnswerCardView: View {
                     ProgressView()
                         .scaleEffect(0.55)
                         .frame(width: 14, height: 14)
-                    Text(card.addedFactsCount > 0 ? "Reloading full answer with added facts…" : "Thinking…")
+                    Text(
+                        card.screenCaptureBadge != nil
+                            ? "Reading screen problem…"
+                            : (card.addedFactsCount > 0 ? "Reloading full answer with added facts…" : "Thinking…")
+                    )
                         .font(.system(size: 11.5))
                         .foregroundColor(.white.opacity(0.55))
                 }

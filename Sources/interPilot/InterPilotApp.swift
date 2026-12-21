@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var enrollmentWindow: NSWindow?
     private var settingsWindow: NSWindow?
     private var statusBarController: StatusBarController?
+    private let regionSelector = ScreenRegionSelectorController()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         SessionCacheCleaner.configureZeroDiskCaching()
@@ -39,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        regionSelector.cancel()
         GlobalHotkeyManager.shared.unregisterAll()
         let semaphore = DispatchSemaphore(value: 0)
         let coord = coordinator
@@ -54,6 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let rootView = OverlayRootView(
             coordinator: coordinator,
             settings: settings,
+            onCaptureScreen: { [weak self] in self?.triggerPresetScreenCapture() },
             onOpenEnrollment: { [weak self] in self?.showEnrollmentWizard() },
             onOpenSettings: { [weak self] in self?.showSettings() },
             onHideStealth: { [weak self] in self?.toggleStealthVisibility() },
@@ -71,6 +74,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             coordinator: coordinator,
             onToggleStealth: { [weak self] in self?.toggleStealthVisibility() },
             onToggleClickThrough: { [weak self] in self?.toggleClickThrough() },
+            onCaptureScreen: { [weak self] in self?.triggerPresetScreenCapture() },
+            onSelectScreenRegion: { [weak self] in self?.startRegionPresetSelection() },
             onOpenEnrollment: { [weak self] in self?.showEnrollmentWizard() },
             onOpenSettings: { [weak self] in self?.showSettings() },
             onQuit: { NSApp.terminate(nil) }
@@ -105,6 +110,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.coordinator.clearMemory()
             case .expandTopAnswer:
                 self.coordinator.expandAnswer()
+            case .capturePresetScreen:
+                self.triggerPresetScreenCapture()
+            case .selectScreenPresetRegion:
+                self.startRegionPresetSelection()
+            }
+        }
+    }
+
+    private func triggerPresetScreenCapture() {
+        if coordinator.isStealthHidden, let panel = overlayPanel {
+            coordinator.isStealthHidden = false
+            WindowStealthGuard.shared.harden(panel)
+            panel.orderFrontRegardless()
+        }
+        coordinator.captureAndSolvePresetScreen()
+    }
+
+    private func startRegionPresetSelection() {
+        let wasSettingsVisible = settingsWindow?.isVisible ?? false
+        if wasSettingsVisible {
+            settingsWindow?.orderOut(nil)
+        }
+        regionSelector.beginSelection { [weak self] mode, displayID, displayName, region in
+            guard let self else { return }
+            self.settings.screenPresetMode = mode
+            self.settings.presetDisplayID = displayID
+            self.settings.presetDisplayName = displayName
+            if let region {
+                self.settings.presetRegion = region
+            }
+            self.coordinator.presetTestPreview = "Preset saved: \(self.settings.screenPresetSummary)"
+            if wasSettingsVisible {
+                self.showSettings()
             }
         }
     }
@@ -116,6 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             WindowStealthGuard.shared.harden(panel)
             panel.orderFrontRegardless()
         } else {
+            regionSelector.cancel()
             coordinator.isStealthHidden = true
             panel.orderOut(nil)
             settingsWindow?.orderOut(nil)
@@ -142,7 +181,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "Voice Enrollment Wizard"
+        window.title = "Voice Calibration"
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.level = .floating
@@ -169,12 +208,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 480, height: 520),
+            contentRect: NSRect(x: 0, y: 0, width: 500, height: 620),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
         )
-        window.title = "interPilot Settings"
+        window.title = "Preferences"
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.level = .floating
@@ -183,6 +222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 coordinator: coordinator,
                 settings: settings,
                 onOpenEnrollment: { [weak self] in self?.showEnrollmentWizard() },
+                onSelectScreenRegion: { [weak self] in self?.startRegionPresetSelection() },
                 onClose: { [weak window] in window?.orderOut(nil) }
             )
         )
