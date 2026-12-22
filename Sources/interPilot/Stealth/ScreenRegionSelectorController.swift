@@ -6,14 +6,17 @@ import InterPilotCore
 public final class ScreenRegionSelectorController {
     private var panels: [NSPanel] = []
     private var completion: ((ScreenCapturePresetMode, UInt32, String, NormalizedScreenRect?) -> Void)?
+    private var cancelHandler: (() -> Void)?
 
     public init() {}
 
     public func beginSelection(
-        onComplete: @escaping (ScreenCapturePresetMode, UInt32, String, NormalizedScreenRect?) -> Void
+        onComplete: @escaping (ScreenCapturePresetMode, UInt32, String, NormalizedScreenRect?) -> Void,
+        onCancel: (() -> Void)? = nil
     ) {
         cancel()
         completion = onComplete
+        cancelHandler = onCancel
 
         let screens = NSScreen.screens
         guard !screens.isEmpty else {
@@ -51,7 +54,7 @@ public final class ScreenRegionSelectorController {
                 self?.finish(mode: .display, displayID: displayID, displayName: displayName, region: nil)
             }
             view.onCancel = { [weak self] in
-                self?.cancel()
+                self?.handleUserCancel()
             }
 
             panel.contentView = view
@@ -71,6 +74,13 @@ public final class ScreenRegionSelectorController {
         }
         panels.removeAll()
         completion = nil
+        cancelHandler = nil
+    }
+
+    private func handleUserCancel() {
+        let onCancel = cancelHandler
+        cancel()
+        onCancel?()
     }
 
     private func finish(

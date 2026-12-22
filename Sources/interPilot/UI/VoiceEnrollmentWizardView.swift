@@ -34,77 +34,107 @@ public struct VoiceEnrollmentWizardView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Candidate Voiceprint Enrollment")
-                        .font(.system(size: 16, weight: .bold))
-                    Text("100% local · Stored in ~/Library/Application Support/interPilot/voiceprint.bin")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(.secondary)
-                }
-                Spacer()
-                if coordinator.isEnrolled {
-                    Label("Enrolled", systemImage: "checkmark.seal.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.green)
-                }
-            }
-
-            if !isComplete {
-                enrollmentStepView
-            } else {
-                calibrationView
-            }
-
-            if let err = errorMessage {
-                Text(err)
-                    .font(.system(size: 11))
-                    .foregroundColor(.red)
-            }
-
-            Spacer()
-
-            HStack {
-                if isComplete {
-                    Button("Re-Record 3 Sentences") {
-                        resetEnrollment()
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Voice Calibration")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(.white.opacity(0.94))
+                        Text("100% local · Saved to Application Support/interPilot/voiceprint.bin")
+                            .font(.system(size: 9.8))
+                            .foregroundColor(.white.opacity(0.50))
+                    }
+                    Spacer()
+                    if coordinator.isEnrolled {
+                        Label("Enrolled", systemImage: "checkmark.seal.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(Color(red: 0.35, green: 0.90, blue: 0.58))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color(red: 0.35, green: 0.90, blue: 0.58).opacity(0.14))
+                            .clipShape(Capsule())
                     }
                 }
-                Spacer()
-                Button(isComplete ? "Done" : "Close") {
-                    cleanup()
-                    onClose()
+
+                VStack(alignment: .leading, spacing: 12) {
+                    if !isComplete {
+                        enrollmentStepView
+                    } else {
+                        calibrationView
+                    }
+
+                    if let err = errorMessage {
+                        Text(err)
+                            .font(.system(size: 10.5))
+                            .foregroundColor(Color(red: 1.0, green: 0.48, blue: 0.48))
+                    }
                 }
-                .keyboardShortcut(.defaultAction)
+                .padding(12)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.white.opacity(0.05))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(Color.white.opacity(0.09), lineWidth: 0.7)
+                )
+
+                HStack {
+                    if isComplete {
+                        Button("Re-Record 3 Sentences") {
+                            resetEnrollment()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    Spacer()
+                    Button(isComplete ? "Done" : "Back to Live") {
+                        cleanup()
+                        onClose()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
             }
+            .padding(.vertical, 2)
         }
-        .padding(18)
-        .frame(width: 500, height: 420)
         .onDisappear {
             cleanup()
         }
     }
 
     private var enrollmentStepView: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 6) {
                 ForEach(0..<prompts.count, id: \.self) { idx in
                     Capsule()
-                        .fill(idx < embeddings.count ? Color.green : (idx == stepIndex ? Color.accentColor : Color.gray.opacity(0.25)))
+                        .fill(
+                            idx < embeddings.count
+                                ? Color(red: 0.35, green: 0.90, blue: 0.58)
+                                : (idx == stepIndex ? Color(red: 0.36, green: 0.82, blue: 0.98) : Color.white.opacity(0.16))
+                        )
                         .frame(height: 5)
                 }
             }
 
             Text("Sentence \(stepIndex + 1) of \(prompts.count)")
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundColor(.secondary)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundColor(.white.opacity(0.60))
 
             Text("\"\(prompts[stepIndex])\"")
-                .font(.system(size: 14, weight: .medium))
-                .padding(14)
+                .font(.system(size: 12.8, weight: .medium))
+                .foregroundColor(.white.opacity(0.92))
+                .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.06)))
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.black.opacity(0.32))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 0.7)
+                )
 
             HStack(spacing: 10) {
                 Button {
@@ -118,53 +148,53 @@ public struct VoiceEnrollmentWizardView: View {
                         isRecording ? "Stop & Save Sample" : "Record Sentence \(stepIndex + 1)",
                         systemImage: isRecording ? "stop.circle.fill" : "mic.circle.fill"
                     )
-                    .frame(minWidth: 170)
+                    .frame(minWidth: 158)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(isRecording ? .red : .accentColor)
+                .tint(isRecording ? .red : Color(red: 0.36, green: 0.82, blue: 0.98))
+                .controlSize(.small)
                 .disabled(isProcessing)
 
                 if isProcessing {
                     ProgressView()
-                        .scaleEffect(0.75)
+                        .scaleEffect(0.65)
                 }
 
-                // Live Mic Level Meter
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
-                        Capsule().fill(Color.gray.opacity(0.2))
+                        Capsule().fill(Color.white.opacity(0.12))
                         Capsule()
-                            .fill(liveLevel > 0.25 ? Color.green : Color.accentColor)
+                            .fill(liveLevel > 0.25 ? Color(red: 0.35, green: 0.90, blue: 0.58) : Color(red: 0.36, green: 0.82, blue: 0.98))
                             .frame(width: geo.size.width * CGFloat(liveLevel))
                     }
                 }
-                .frame(height: 10)
+                .frame(height: 8)
             }
 
             Text(statusMessage)
-                .font(.system(size: 11.5))
-                .foregroundColor(.secondary)
+                .font(.system(size: 10.5))
+                .foregroundColor(.white.opacity(0.62))
 
             if coordinator.isEnrolled {
-                Divider().padding(.top, 4)
+                Divider().background(Color.white.opacity(0.08))
                 Button("Skip to Test My Voice Meter →") {
                     isComplete = true
                 }
                 .buttonStyle(.link)
-                .font(.system(size: 11.5))
+                .font(.system(size: 10.8))
             }
         }
     }
 
     private var calibrationView: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 11) {
             Label("Voiceprint Saved Locally", systemImage: "checkmark.circle.fill")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(.green)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(Color(red: 0.35, green: 0.90, blue: 0.58))
 
-            Text("Speak normally while testing to calibrate your match threshold. Audio above the threshold is labeled [Candidate] and never triggers LLM answers.")
-                .font(.system(size: 11.5))
-                .foregroundColor(.secondary)
+            Text("Speak normally to verify your match threshold. Audio above the line is labeled [YOU] and kept only in rolling memory.")
+                .font(.system(size: 10.8))
+                .foregroundColor(.white.opacity(0.65))
 
             HStack {
                 Button {
@@ -180,42 +210,44 @@ public struct VoiceEnrollmentWizardView: View {
                     )
                 }
                 .buttonStyle(.borderedProminent)
+                .controlSize(.small)
 
                 Spacer()
 
                 let sim = coordinator.liveTestSimilarity
                 let matched = sim >= settings.speakerSimilarityThreshold
-                Text(String(format: "Cosine Similarity: %.2f (%@)", sim, matched ? "MATCH: Candidate" : "Below Threshold"))
-                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                    .foregroundColor(matched ? .green : .orange)
+                Text(String(format: "Sim %.2f (%@)", sim, matched ? "MATCH" : "Below"))
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundColor(matched ? Color(red: 0.35, green: 0.90, blue: 0.58) : .orange)
             }
 
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(Color.gray.opacity(0.18))
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(coordinator.liveTestSimilarity >= settings.speakerSimilarityThreshold ? Color.green : Color.orange)
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(Color.white.opacity(0.12))
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(coordinator.liveTestSimilarity >= settings.speakerSimilarityThreshold ? Color(red: 0.35, green: 0.90, blue: 0.58) : .orange)
                         .frame(width: geo.size.width * CGFloat(min(1.0, max(0.0, coordinator.liveTestSimilarity))))
-                    // Threshold marker line
                     Rectangle()
-                        .fill(Color.primary)
+                        .fill(Color.white)
                         .frame(width: 2)
                         .offset(x: geo.size.width * CGFloat(settings.speakerSimilarityThreshold))
                 }
             }
-            .frame(height: 18)
+            .frame(height: 15)
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack {
                     Text("Match Threshold")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.white.opacity(0.84))
                     Spacer()
                     Text(String(format: "%.2f (default 0.58)", settings.speakerSimilarityThreshold))
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundColor(.secondary)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.62))
                 }
                 Slider(value: $settings.speakerSimilarityThreshold, in: 0.30...0.85, step: 0.01)
+                    .controlSize(.small)
             }
         }
     }

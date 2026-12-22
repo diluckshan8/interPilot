@@ -8,7 +8,7 @@ struct InterPilotApp {
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
-        app.setActivationPolicy(.accessory) // Menu-bar-only agent (matches LSUIElement = YES)
+        app.setActivationPolicy(.accessory) // No Dock icon and no macOS top menu-bar icon (matches LSUIElement = YES)
         app.run()
     }
 }
@@ -16,28 +16,31 @@ struct InterPilotApp {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let settings = AppSettings.shared
+    private let navState = OverlayNavigationState()
     private lazy var coordinator = InterviewSessionCoordinator(settings: settings)
     private var overlayPanel: StealthOverlayPanel?
-    private var enrollmentWindow: NSWindow?
-    private var settingsWindow: NSWindow?
-    private var statusBarController: StatusBarController?
     private let regionSelector = ScreenRegionSelectorController()
     private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         SessionCacheCleaner.configureZeroDiskCaching()
-        ProcessInfo.processInfo.disableSuddenTermination() // Ensure applicationWillTerminate always stops llama-server
+        ProcessInfo.processInfo.disableSuddenTermination() // Ensure clean shutdown always stops llama-server
+        installHiddenMainMenu()
         WindowStealthGuard.shared.install()
         setupOverlayPanel()
-        setupMenuBar()
         setupHotkeys()
 
         Task {
             await coordinator.bootstrap()
             if !coordinator.isEnrolled {
-                showEnrollmentWizard()
+                navState.activeTab = .voice
             }
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showOverlayPanel()
+        return true
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -45,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         isTerminating = true
         regionSelector.cancel()
         GlobalHotkeyManager.shared.unregisterAll()
+        overlayPanel?.orderOut(nil)
         let coord = coordinator
         Task { @MainActor in
             await coord.shutdown()
@@ -59,15 +63,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setupOverlayPanel() {
-        let panel = StealthOverlayPanel(contentRect: NSRect(x: 0, y: 0, width: 470, height: 520))
+        let panel = StealthOverlayPanel(contentRect: NSRect(x: 0, y: 0, width: 500, height: 560))
         let rootView = OverlayRootView(
             coordinator: coordinator,
             settings: settings,
+            navState: navState,
             onCaptureScreen: { [weak self] in self?.triggerPresetScreenCapture() },
-            onOpenEnrollment: { [weak self] in self?.showEnrollmentWizard() },
-            onOpenSettings: { [weak self] in self?.showSettings() },
+            onSelectScreenRegion: { [weak self] in self?.startRegionPresetSelection() },
             onHideStealth: { [weak self] in self?.toggleStealthVisibility() },
-            onToggleClickThrough: { [weak self] in self?.toggleClickThrough() }
+            onQuitApp: { [weak self] in self?.quitApplication() }
         )
         panel.contentView = NSHostingView(rootView: rootView)
         panel.positionTopRightDefault()
@@ -76,17 +80,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlayPanel = panel
     }
 
-    private func setupMenuBar() {
-        statusBarController = StatusBarController(
-            coordinator: coordinator,
-            onToggleStealth: { [weak self] in self?.toggleStealthVisibility() },
-            onToggleClickThrough: { [weak self] in self?.toggleClickThrough() },
-            onCaptureScreen: { [weak self] in self?.triggerPresetScreenCapture() },
-            onSelectScreenRegion: { [weak self] in self?.startRegionPresetSelection() },
-            onOpenEnrollment: { [weak self] in self?.showEnrollmentWizard() },
-            onOpenSettings: { [weak self] in self?.showSettings() },
-            onQuit: { NSApp.terminate(nil) }
-        )
+    /// Installs a standard Edit/App menu (invisible in `.accessory` / `LSUIElement` mode)
+    /// so Cmd+C/V/X/A work inside Settings text fields and Cmd+Q cleanly terminates the app.
+    private func installHiddenMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        let quitItem = NSMenuItem(title: "Quit", action: #selector(handleQuitShortcut), keyEquivalent: "q")
+        quitItem.target = self
+        appMenu.addItem(quitItem)
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func handleQuitShortcut() {
+        quitApplication()
+    }
+
+    private func quitApplication() {
+        overlayPanel?.orderOut(nil)
+        regionSelector.cancel()
+        NSApp.terminate(nil)
     }
 
     private func setupHotkeys() {
@@ -125,7 +154,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func showOverlayPanel() {
+        guard let panel = overlayPanel else { return }
+        coordinator.isStealthHidden = false
+        coordinator.isClickThrough = false
+        panel.ignoresMouseEvents = false
+        WindowStealthGuard.shared.harden(panel)
+        panel.orderFrontRegardless()
+    }
+
     private func triggerPresetScreenCapture() {
+        navState.activeTab = .live
         if coordinator.isStealthHidden, let panel = overlayPanel {
             coordinator.isStealthHidden = false
             WindowStealthGuard.shared.harden(panel)
@@ -135,23 +174,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startRegionPresetSelection() {
-        let wasSettingsVisible = settingsWindow?.isVisible ?? false
-        if wasSettingsVisible {
-            settingsWindow?.orderOut(nil)
+        let wasHidden = coordinator.isStealthHidden
+        if !wasHidden {
+            overlayPanel?.orderOut(nil)
         }
-        regionSelector.beginSelection { [weak self] mode, displayID, displayName, region in
-            guard let self else { return }
-            self.settings.screenPresetMode = mode
-            self.settings.presetDisplayID = displayID
-            self.settings.presetDisplayName = displayName
-            if let region {
-                self.settings.presetRegion = region
+        regionSelector.beginSelection(
+            onComplete: { [weak self] mode, displayID, displayName, region in
+                guard let self else { return }
+                self.settings.screenPresetMode = mode
+                self.settings.presetDisplayID = displayID
+                self.settings.presetDisplayName = displayName
+                if let region {
+                    self.settings.presetRegion = region
+                }
+                self.coordinator.presetTestPreview = "Preset saved: \(self.settings.screenPresetSummary)"
+                if !wasHidden, let panel = self.overlayPanel {
+                    WindowStealthGuard.shared.harden(panel)
+                    panel.orderFrontRegardless()
+                }
+            },
+            onCancel: { [weak self] in
+                guard let self else { return }
+                if !wasHidden, let panel = self.overlayPanel {
+                    WindowStealthGuard.shared.harden(panel)
+                    panel.orderFrontRegardless()
+                }
             }
-            self.coordinator.presetTestPreview = "Preset saved: \(self.settings.screenPresetSummary)"
-            if wasSettingsVisible {
-                self.showSettings()
-            }
-        }
+        )
     }
 
     private func toggleStealthVisibility() {
@@ -164,79 +213,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             regionSelector.cancel()
             coordinator.isStealthHidden = true
             panel.orderOut(nil)
-            settingsWindow?.orderOut(nil)
-            enrollmentWindow?.orderOut(nil)
         }
     }
 
     private func toggleClickThrough() {
         coordinator.isClickThrough.toggle()
         overlayPanel?.ignoresMouseEvents = coordinator.isClickThrough
-    }
-
-    private func showEnrollmentWizard() {
-        if let existing = enrollmentWindow {
-            WindowStealthGuard.shared.harden(existing)
-            existing.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
-
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 500, height: 420),
-            styleMask: [.titled, .closable],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = "Voice Calibration"
-        window.isReleasedWhenClosed = false
-        window.isRestorable = false
-        window.level = .floating
-        window.contentView = NSHostingView(
-            rootView: VoiceEnrollmentWizardView(
-                coordinator: coordinator,
-                settings: settings,
-                onClose: { [weak window] in window?.orderOut(nil) }
-            )
-        )
-        window.center()
-        WindowStealthGuard.shared.harden(window)
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        enrollmentWindow = window
-    }
-
-    private func showSettings() {
-        if let existing = settingsWindow {
-            WindowStealthGuard.shared.harden(existing)
-            existing.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
-
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 500, height: 620),
-            styleMask: [.titled, .closable],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = "Preferences"
-        window.isReleasedWhenClosed = false
-        window.isRestorable = false
-        window.level = .floating
-        window.contentView = NSHostingView(
-            rootView: SettingsView(
-                coordinator: coordinator,
-                settings: settings,
-                onOpenEnrollment: { [weak self] in self?.showEnrollmentWizard() },
-                onSelectScreenRegion: { [weak self] in self?.startRegionPresetSelection() },
-                onClose: { [weak window] in window?.orderOut(nil) }
-            )
-        )
-        window.center()
-        WindowStealthGuard.shared.harden(window)
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        settingsWindow = window
     }
 }

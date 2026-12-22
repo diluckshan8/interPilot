@@ -20,7 +20,7 @@ public final class StealthOverlayPanel: NSPanel {
         self.backgroundColor = .clear
         self.hasShadow = true
         self.isMovableByWindowBackground = true
-        self.minSize = NSSize(width: 380, height: 260)
+        self.minSize = NSSize(width: 420, height: 320)
         self.maxSize = NSSize(width: 960, height: 1100)
         self.titleVisibility = .hidden
         self.titlebarAppearsTransparent = true
