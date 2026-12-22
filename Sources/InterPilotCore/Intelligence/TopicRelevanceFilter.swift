@@ -54,7 +54,11 @@ public enum TopicRelevanceFilter {
         "let's switch gears", "lets switch gears", "switching gears",
         "let's switch to", "lets switch to",
         "different topic", "changing topics", "new topic",
-        "now coming to", "coming to the next", "let's jump to", "lets jump to"
+        "now coming to", "coming to the next", "let's jump to", "lets jump to",
+        "move to manager round", "move to the manager round",
+        "moving to manager round", "moving to the manager round",
+        "move to managerial round", "moving to managerial round",
+        "transition to manager round", "move to hr round"
     ]
 
     private static let explicitCrossTurnMarkers: [String] = [
@@ -165,8 +169,8 @@ public enum TopicRelevanceFilter {
         let words = normalized.split(separator: " ").map(String.init)
         guard !words.isEmpty else { return false }
 
-        if words.count <= 5 {
-            return extractSpecificSubjectTokens(question).isEmpty
+        if words.count <= 5 && extractSpecificSubjectTokens(question).isEmpty {
+            return true
         }
 
         let lower = question.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -228,6 +232,24 @@ public enum TopicRelevanceFilter {
         }
     }
 
+    private static func hasUnresolvedExternalPronoun(_ question: String) -> Bool {
+        let words = QuestionDetector.normalize(question).split(separator: " ").map(String.init)
+        guard !words.isEmpty, words.count <= 9 else { return false }
+        let pronouns: Set<String> = ["it", "its", "that", "this", "they", "them", "those", "these"]
+        for i in words.indices where pronouns.contains(words[i]) {
+            if words[i] == "that", i + 1 < words.count, nonNounAfterDemonstrative.contains(words[i + 1]) {
+                continue
+            }
+            let priorSubjects = words[0..<i].filter {
+                $0.count >= 3 && !stopwords.contains($0) && !broadUmbrellaWords.contains($0)
+            }
+            if priorSubjects.count <= 1 {
+                return true
+            }
+        }
+        return false
+    }
+
     public static func selectRelevantContext(
         for question: String,
         historyTurns: [ConversationTurn],
@@ -264,7 +286,7 @@ public enum TopicRelevanceFilter {
         // Completely new, standalone topic with zero subject overlap and no explicit cross-turn reference -> pure isolated prompt
         let lower = question.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let hasExplicitCrossTurn = explicitCrossTurnMarkers.contains { lower.contains($0) }
-        if !subjectTokens.isEmpty && matchingHistoryIndices.isEmpty && matchingSummaryLines.isEmpty && !hasExplicitCrossTurn {
+        if !subjectTokens.isEmpty && matchingHistoryIndices.isEmpty && matchingSummaryLines.isEmpty && !hasExplicitCrossTurn && !hasUnresolvedExternalPronoun(question) {
             return ([], "")
         }
         if !hasBackRef && matchingHistoryIndices.isEmpty && matchingSummaryLines.isEmpty {

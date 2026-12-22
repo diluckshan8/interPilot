@@ -3,7 +3,7 @@ import Foundation
 @testable import InterPilotCore
 import Testing
 
-@Suite("Video Scenario Audio Pipeline, First-Person Voice & Gap Connection")
+@Suite("Video Scenario Audio Pipeline, First-Person Voice & Gap Connection", .serialized)
 struct VideoScenarioAudioPipelineTests {
     @Test("Multi-sentence scenario setup separated by pauses connects into one unified answer card")
     @MainActor
@@ -151,6 +151,54 @@ struct VideoScenarioAudioPipelineTests {
         #expect(cleaned.contains("I can enable leak detection"))
         #expect(cleaned.contains("I will set a timeout."))
         #expect(cleaned.contains("`you_should_keep`"))
+    }
+
+    @Test("Core Java acronym and homophone normalization for TCS-style interviews")
+    func normalizesCoreJavaAcronymsAndHomophones() {
+        #expect(AccentTranscriptNormalizer.normalize("What is the difference between J D K, J R E, and J V M?")
+                == "What is the difference between JDK, JRE, and JVM?")
+        #expect(AccentTranscriptNormalizer.normalize("Compare JDK and gre in Java bytecode execution")
+                == "Compare JDK and JRE in Java bytecode execution")
+        #expect(AccentTranscriptNormalizer.normalize("Explain oops concepts and array list vs linked list")
+                == "Explain OOPs concepts and ArrayList vs LinkedList")
+        #expect(AccentTranscriptNormalizer.normalize("Use hikari cp with shed lock for scheduled jobs")
+                == "Use HikariCP with ShedLock for scheduled jobs")
+    }
+
+    @Test("Rapid Core Java yes/no, intro, closing detection and definitional mock-candidate suppression")
+    func detectsRapidCoreJavaAndSuppressesMockDefinitions() {
+        let detector = QuestionDetector()
+        #expect(detector.evaluate(text: "Can we overload main").shouldTrigger == true)
+        #expect(detector.evaluate(text: "Please introduce yourself").shouldTrigger == true)
+        #expect(detector.evaluate(text: "That's all from my side, do you have any questions for us?").shouldTrigger == true)
+
+        // Definitional mock-candidate answers on system audio must be suppressed
+        let mockDef1 = "Yes sir, JDK stands for Java Development Kit and includes the compiler."
+        let mockDef2 = "The difference between JDK and JRE is that JDK includes compiler tools."
+        #expect(detector.evaluate(text: mockDef1).shouldTrigger == false)
+        #expect(detector.evaluate(text: mockDef2).shouldTrigger == false)
+        if case .candidateAnswerNarrative = InterviewerRoleVerifier.analyze(mockDef1) {
+            // expected
+        } else {
+            Issue.record("Expected candidateAnswerNarrative for mockDef1")
+        }
+        if case .candidateAnswerNarrative = InterviewerRoleVerifier.analyze(mockDef2) {
+            // expected
+        } else {
+            Issue.record("Expected candidateAnswerNarrative for mockDef2")
+        }
+    }
+
+    @Test("Short pronoun follow-up ('Can we overload it?') preserves immediately preceding main method turn")
+    func shortPronounFollowUpPreservesContext() {
+        let mem = RollingConversationMemory(maxRecentTurns: 10)
+        mem.append(role: .interviewer, text: "Explain public static void main in Java.")
+        mem.append(role: .candidate, text: "It is the JVM entry point method.")
+
+        let msgs = PromptBuilder.buildAnswerMessages(question: "Can we overload it?", memory: mem)
+        let userContent = msgs.last?.content ?? ""
+        #expect(userContent.contains("public static void main"))
+        #expect(userContent.contains("Can we overload it?"))
     }
 
     private static func synthesizeWav16k(voice: String, text: String, outURL: URL) throws -> [Float] {
@@ -305,6 +353,10 @@ struct VideoScenarioAudioPipelineTests {
         try await waitForAnswerComplete()
 
         let ch2Count = coordinator.answers.count
+        if ch2Count == 0 {
+            print("=== CH2 DEBUG TRANSCRIPTS ===")
+            for t in coordinator.transcriptEntries { print("  [\(t.role.rawValue)] trig=\(t.triggeredAnswer) :: \(t.text)") }
+        }
         let ch2Card = try #require(coordinator.answers.first, "Expected Chapter 2 answer card from live audio")
         print("=== CH2 QUESTION ===\n\(ch2Card.question)\n=== CH2 ANSWER ===\n\(ch2Card.answerMarkdown)\n====================")
         #expect(ch2Count == 1)
@@ -343,6 +395,153 @@ struct VideoScenarioAudioPipelineTests {
         #expect(ch3Lower.contains("i will") || ch3Lower.contains("i would") || ch3Lower.contains("i'll") || ch3Lower.contains("i use") || ch3Lower.contains("i evict") || ch3Lower.contains("i invalidate") || ch3Lower.contains("i configure"))
         #expect(ch3Lower.contains("cache") || ch3Lower.contains("evict") || ch3Lower.contains("ttl") || ch3Lower.contains("invalidat") || ch3Lower.contains("redis"))
         #expect(!ch3Lower.contains("lazy initialization") && !ch3Lower.contains("startup time"))
+
+        await coordinator.shutdown()
+    }
+
+    @Test("Live 3-voice TCS panel audio end-to-end test matching 6XQKW-PjfAA (Aman Tech + Rishi Candidate + Daniel Manager)")
+    @MainActor
+    func liveTCSJavaAndManagerPanelAudioEndToEnd() async throws {
+        guard ModelPaths.resolveSileroVADModel() != nil,
+              ModelPaths.resolveWhisperModel(.smallMultilingualQ5_1) != nil,
+              ModelPaths.resolveSpeakerModel() != nil,
+              ModelPaths.resolveLlamaServerBinary() != nil,
+              ModelPaths.resolveQwenModel() != nil else {
+            print("SKIP liveTCSJavaAndManagerPanelAudioEndToEnd: bundled models not present")
+            return
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("interpilot_tcs_e2e_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let silence1_4s = [Float](repeating: 0, count: 22_400)
+
+        let q1Audio = try Self.synthesizeWav16k(
+            voice: "Aman",
+            text: "What is the difference between J D K, J R E, and J V M?",
+            outURL: tempDir.appendingPathComponent("tcs_q1.wav")
+        )
+        let candAudio = try Self.synthesizeWav16k(
+            voice: "Rishi",
+            text: "Yes sir, J D K stands for Java Development Kit, and the difference between J D K and J R E is that J D K includes compiler tools.",
+            outURL: tempDir.appendingPathComponent("tcs_cand.wav")
+        )
+        let q2Audio = try Self.synthesizeWav16k(
+            voice: "Aman",
+            text: "Explain public static void main in Java.",
+            outURL: tempDir.appendingPathComponent("tcs_q2.wav")
+        )
+        let q2FollowUpAudio = try Self.synthesizeWav16k(
+            voice: "Aman",
+            text: "Can we overload it?",
+            outURL: tempDir.appendingPathComponent("tcs_q2_fu.wav")
+        )
+        let handoffAudio = try Self.synthesizeWav16k(
+            voice: "Aman",
+            text: "Okay I am done from my side, over to you Rajesh.",
+            outURL: tempDir.appendingPathComponent("tcs_handoff.wav")
+        )
+        let managerAudio = try Self.synthesizeWav16k(
+            voice: "Daniel",
+            text: "How much would you rate yourself in Java out of ten?",
+            outURL: tempDir.appendingPathComponent("tcs_mgr.wav")
+        )
+
+        let suiteName = "com.local.interPilot.tcsE2E.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettings(defaults: defaults)
+        settings.llmBackendMode = .bundledLlamaServer
+        settings.selectedWhisperModel = .smallMultilingualQ5_1
+
+        let coordinator = InterviewSessionCoordinator(settings: settings)
+        await coordinator.bootstrap()
+        defer {
+            Task { @MainActor in
+                await coordinator.shutdown()
+            }
+        }
+        try await coordinator.whisper.preload(variant: .smallMultilingualQ5_1)
+
+        let vad = try SileroVADProcessor(speechThreshold: 0.35, silenceDurationMs: 780)
+
+        func pushAudio(_ samples: [Float]) async throws {
+            let leadSilence = [Float](repeating: 0, count: 6_400) // 0.4s pre-roll like live audio stream
+            let segs = Self.feedThroughVAD(leadSilence + samples + silence1_4s, vad: vad)
+            for seg in segs {
+                await coordinator.processSpeechSegment(
+                    SpeechSegmentEvent(source: .systemAudio, samples16k: seg, isPartial: false)
+                )
+            }
+            try await Task.sleep(nanoseconds: 550_000_000)
+        }
+
+        func waitForAnswerComplete(previousCardID: UUID? = nil, timeoutSeconds: TimeInterval = 28.0) async throws {
+            let deadline = Date().addingTimeInterval(timeoutSeconds)
+            while Date() < deadline {
+                if let card = coordinator.answers.first,
+                   card.id != previousCardID,
+                   !card.isStreaming,
+                   (!card.answerMarkdown.isEmpty || card.errorText != nil) {
+                    return
+                }
+                try await Task.sleep(nanoseconds: 150_000_000)
+            }
+        }
+
+        // 1. Tech Interviewer 1 (Aman): JDK / JRE / JVM
+        try await pushAudio(q1Audio)
+        try await waitForAnswerComplete()
+        let q1Card = try #require(coordinator.answers.first, "Expected JDK/JRE/JVM answer card")
+        print("=== TCS Q1 ===\n\(q1Card.question)\n=== TCS A1 ===\n\(q1Card.answerMarkdown)\n============")
+        #expect(q1Card.errorText == nil)
+        #expect(q1Card.question.contains("JDK"))
+        #expect(q1Card.question.contains("JVM"))
+        let a1Lower = q1Card.answerMarkdown.lowercased()
+        #expect(a1Lower.contains("jdk") && a1Lower.contains("jvm"))
+
+        // 2. Mock Candidate (Rishi) -> must NOT trigger a new card
+        let countBeforeCand = coordinator.answers.count
+        try await pushAudio(candAudio)
+        try await Task.sleep(nanoseconds: 500_000_000)
+        #expect(coordinator.answers.count == countBeforeCand)
+        #expect(coordinator.answers.first?.id == q1Card.id)
+
+        // 3. Tech Interviewer 1 (Aman): public static void main -> replaces Q1 card
+        try await pushAudio(q2Audio)
+        try await waitForAnswerComplete(previousCardID: q1Card.id)
+        if coordinator.answers.first?.id == q1Card.id {
+            print("=== TCS Q2 DEBUG TRANSCRIPTS (panelists=\(coordinator.detectedInterviewerCount)) ===")
+            for t in coordinator.transcriptEntries { print("  [\(t.role.rawValue) INT \(t.interviewerIndex ?? -1)] trig=\(t.triggeredAnswer) :: \(t.text)") }
+        }
+        let q2Card = try #require(coordinator.answers.first, "Expected main method answer card")
+        print("=== TCS Q2 ===\n\(q2Card.question)\n=== TCS A2 ===\n\(q2Card.answerMarkdown)\n============")
+        #expect(coordinator.answers.count == 1)
+        #expect(q2Card.question.lowercased().contains("main"))
+        #expect(!q2Card.answerMarkdown.lowercased().contains("jdk"))
+
+        // 4. Rapid 4-word pronoun follow-up ("Can we overload it?")
+        try await pushAudio(q2FollowUpAudio)
+        try await waitForAnswerComplete(previousCardID: q2Card.id)
+        let fuCard = try #require(coordinator.answers.first, "Expected overload follow-up card")
+        print("=== TCS Q2 FU ===\n\(fuCard.question)\n=== TCS A2 FU ===\n\(fuCard.answerMarkdown)\n===============")
+        #expect(fuCard.errorText == nil)
+        let fuLower = fuCard.answerMarkdown.lowercased()
+        #expect(fuLower.contains("overload") || fuLower.contains("main"))
+
+        // 5. Handoff to Manager round (Aman -> Daniel)
+        try await pushAudio(handoffAudio)
+        try await pushAudio(managerAudio)
+        try await waitForAnswerComplete(previousCardID: fuCard.id)
+        let mgrCard = try #require(coordinator.answers.first, "Expected Manager self-rating answer card")
+        print("=== TCS MGR (INT \(mgrCard.interviewerIndex ?? -1), panelists=\(coordinator.detectedInterviewerCount)) ===\n\(mgrCard.question)\n=== TCS MGR ANS ===\n\(mgrCard.answerMarkdown)\n==================")
+        #expect(mgrCard.errorText == nil)
+        #expect(coordinator.detectedInterviewerCount >= 2)
+        #expect(mgrCard.interviewerIndex != nil && mgrCard.interviewerIndex != q1Card.interviewerIndex)
+        let mgrLower = mgrCard.answerMarkdown.lowercased()
+        #expect(!mgrLower.contains("as an ai"))
+        #expect(mgrLower.contains("i ") || mgrLower.contains("i'll") || mgrLower.contains("my "))
 
         await coordinator.shutdown()
     }

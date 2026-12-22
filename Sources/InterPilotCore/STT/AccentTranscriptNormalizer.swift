@@ -21,7 +21,19 @@ public enum AccentTranscriptNormalizer {
         (#"\brest\s+a\s*p\s*i\b"#, "REST API"),
         (#"\btransaction(al)?\s+box(\s+pattern)?\b"#, "transactional outbox$2"),
         (#"\bout\s+box\s+pattern\b"#, "outbox pattern"),
-        (#"\bc\s+a\s+p\s+theorem\b"#, "CAP theorem")
+        (#"\bc\s+a\s+p\s+theorem\b"#, "CAP theorem"),
+        (#"\bj\s+d\s+k\b"#, "JDK"),
+        (#"\bj\s+r\s+e\b"#, "JRE"),
+        (#"\bj\s+v\s+m\b"#, "JVM"),
+        (#"\boops\s+(concept|concepts|pillar|pillars|principle|principles)\b"#, "OOPs $1"),
+        (#"\barray\s+list\b"#, "ArrayList"),
+        (#"\blinked\s+list\b"#, "LinkedList"),
+        (#"\bhash\s+table\b"#, "Hashtable"),
+        (#"\bhash\s+set\b"#, "HashSet"),
+        (#"\bstring\s+builder\b"#, "StringBuilder"),
+        (#"\bstring\s+buffer\b"#, "StringBuffer"),
+        (#"\bhikari\s*c\s*p\b"#, "HikariCP"),
+        (#"\bshed\s+lock\b"#, "ShedLock")
     ]
 
     private static let reactContextWords: Set<String> = [
@@ -84,6 +96,10 @@ public enum AccentTranscriptNormalizer {
         }
         if !contextTokens.isDisjoint(with: redisContextWords) {
             text = replaceRegex(text, pattern: #"\breddish\b"#, template: "Redis")
+        }
+        let jvmContextWords: Set<String> = ["jdk", "jvm", "bytecode"]
+        if !contextTokens.isDisjoint(with: jvmContextWords) {
+            text = replaceRegex(text, pattern: #"\b(gre|jerry|jie)\b"#, template: "JRE")
         }
 
         // 3. Indian English scale units (lakh / crore) -> inline numeric annotation

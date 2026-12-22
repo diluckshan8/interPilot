@@ -22,15 +22,17 @@ public final class QuestionDetector: @unchecked Sendable {
         "what", "what all", "what means", "how", "how exactly", "how it",
         "why", "why we", "when", "where", "which", "who", "kindly",
         "can you", "could you", "would you", "will you",
-        "do you", "did you", "have you", "are you",
-        "is it", "is there", "are there", "does it", "does the",
+        "can we", "could we", "can a", "can an", "can the",
+        "do you", "do we", "did you", "have you", "are you", "are we",
+        "is it", "is there", "is java", "is string", "is a", "is an", "is the",
+        "are there", "does it", "does a", "does an", "does the",
         "should we", "should you", "if you"
     ]
 
     private static let leadingImperativeVerbs: [String] = [
         "explain", "describe", "design", "architect", "implement", "write", "build",
         "compare", "contrast", "define", "elaborate", "clarify", "optimize", "optimise",
-        "debug", "refactor", "differentiate"
+        "debug", "refactor", "differentiate", "introduce"
     ]
 
     private static let leadingImperativeModifiers: Set<String> = [
@@ -49,7 +51,9 @@ public final class QuestionDetector: @unchecked Sendable {
         "what is your understanding", "have a go", "your take on",
         "under the bonnet", "under the hood", "double click on", "dive deeper into",
         "can you specify", "could you specify", "can you explain", "could you explain",
-        "can you tell", "could you tell", " vs ", " versus "
+        "can you tell", "could you tell", "introduce yourself", "about yourself",
+        "tell me about your", "questions for us", "questions for me", "anything you want to ask",
+        " vs ", " versus "
     ]
 
     private static let technicalKeywords: Set<String> = [
@@ -82,7 +86,11 @@ public final class QuestionDetector: @unchecked Sendable {
         "memo", "memoization", "render", "rerender", "nextjs", "typescript", "closure",
         // UK spellings & scale / resilience vocabulary
         "serialisation", "optimise", "optimisation", "synchronised", "queueing", "marshalling",
-        "lakh", "crore", "failover", "quorum", "backpressure"
+        "lakh", "crore", "failover", "quorum", "backpressure",
+        // Core Java / OOPs / TCS interview terms
+        "arraylist", "linkedlist", "hashtable", "hashset", "stringbuilder", "stringbuffer",
+        "jdk", "jre", "bytecode", "oops", "polymorphism", "overloading", "overriding",
+        "encapsulation", "abstraction", "truncate", "hikaricp", "shedlock"
     ]
 
     private static let pureBackchannels: Set<String> = [
@@ -197,7 +205,7 @@ public final class QuestionDetector: @unchecked Sendable {
             return .trigger(confidence: matchedKeywords.isEmpty ? 0.72 : 0.92, reason: "Interview action cue")
         }
 
-        if startsWithInterrogative && words.count >= 4 {
+        if startsWithInterrogative && words.count >= 3 {
             recentTriggers.append((normalized: normalized, timestamp: now))
             return .trigger(confidence: matchedKeywords.isEmpty ? 0.70 : 0.90, reason: "Interrogative phrase")
         }
@@ -230,6 +238,13 @@ public final class QuestionDetector: @unchecked Sendable {
 
     public static func isPanelHandoffOrLogistics(_ normalized: String, hasTechnicalKeyword: Bool) -> Bool {
         if hasTechnicalKeyword { return false }
+        if normalized.contains("questions for us")
+            || normalized.contains("questions for me")
+            || normalized.contains("question for us")
+            || normalized.contains("ask us")
+            || normalized.contains("ask me") {
+            return false
+        }
         return panelHandoffAndLogisticsCues.contains { normalized.contains($0) }
     }
 

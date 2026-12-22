@@ -19,7 +19,18 @@ public enum InterviewerRoleVerifier {
         "first i will", "first i would", "i will check", "i would check",
         "i will use", "i would use", "i usually ", "i generally ",
         "i configured ", "we configured ", "we solved ",
-        "we can use ", "we can configure ", "the main difference is"
+        "we can use ", "we can configure ", "the main difference is",
+        "yes sir", "yeah sir", "no sir", "actually sir",
+        "good morning sir", "good afternoon sir", "good evening sir",
+        "hello sir", "thank you sir",
+        "my name is ", "i completed my ", "i graduated ",
+        "i would rate myself", "i rate myself",
+        "i am comfortable", "i am flexible",
+        " stands for ", " is platform independent because ", " is immutable because "
+    ]
+
+    private static let leadingQuestionStarts: [String] = [
+        "what ", "explain ", "tell ", "can ", "could ", "how ", "why ", "compare ", "describe "
     ]
 
     private static let interviewerSecondPersonMarkers: [String] = [
@@ -63,6 +74,14 @@ public enum InterviewerRoleVerifier {
             || interviewerSecondPersonMarkers.contains(where: { lower.contains($0) })
         if !endsWithClarification, !hasInterviewerQuestionCue, candidateAnswerMarkers.contains(where: { lower.contains($0) }) {
             return .candidateAnswerNarrative(reason: "First-person candidate answer framing")
+        }
+
+        // 1b. Declarative "the difference between X and Y is ..." definition given by a mock candidate
+        if !trimmed.contains("?"),
+           !leadingQuestionStarts.contains(where: { lower.hasPrefix($0) || normalized.hasPrefix(QuestionDetector.normalize($0)) }),
+           lower.contains("the difference between "),
+           lower.contains(" is ") {
+            return .candidateAnswerNarrative(reason: "Declarative difference-between explanation")
         }
 
         // 2. Long declarative explanation with no question mark and no interviewer prompt

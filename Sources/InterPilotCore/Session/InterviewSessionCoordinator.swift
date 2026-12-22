@@ -1209,6 +1209,7 @@ public final class InterviewSessionCoordinator: ObservableObject {
                 guard let topCard = answers.first,
                       topCard.screenCaptureBadge == nil,
                       !hasCandidateAnsweredSinceTopCard,
+                      now.timeIntervalSince(topCard.timestamp) <= 10.0,
                       let topIdx = topCard.interviewerIndex,
                       let curIdx = effectiveInterviewerIndex else {
                     return false
@@ -1261,7 +1262,24 @@ public final class InterviewSessionCoordinator: ObservableObject {
         )
         let isBackchannel = QuestionDetector.isPureBackchannel(workingNorm)
 
-        if workingWordCount >= 4 && !isBackchannel && !isHandoff && !isNarrative {
+        if isHandoff {
+            recentSetupSentences.removeAll(keepingCapacity: false)
+            if answers.first?.isStreaming == false {
+                hasCandidateAnsweredSinceTopCard = true
+            }
+        }
+
+        let isDifferentPanelistShortlyAfterTop: Bool = {
+            guard let top = answers.first,
+                  top.screenCaptureBadge == nil,
+                  let topIdx = top.interviewerIndex,
+                  let curIdx = effectiveInterviewerIndex else {
+                return false
+            }
+            return topIdx != curIdx && now.timeIntervalSince(top.timestamp) < 45.0
+        }()
+
+        if workingWordCount >= 4 && workingWordCount <= 30 && !isBackchannel && !isHandoff && !isNarrative && !isDifferentPanelistShortlyAfterTop {
             recentSetupSentences.append((text: workingText, timestamp: now, interviewerIndex: effectiveInterviewerIndex))
             if recentSetupSentences.count > 3 {
                 recentSetupSentences.removeFirst(recentSetupSentences.count - 3)

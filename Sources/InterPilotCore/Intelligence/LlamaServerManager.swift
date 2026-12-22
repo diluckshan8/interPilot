@@ -1,15 +1,33 @@
 import Darwin
 import Foundation
 
-// File-scoped PID used by signal/atexit handlers so llama-server never leaks as an orphan process.
-private var gManagedLlamaPID: pid_t = 0
+// File-scoped PID tracking used by signal/atexit handlers and orphan sweeping so parallel instances
+// never kill each other's active llama-server and shutdown leaves zero orphans.
+private let gManagedPIDLock = NSLock()
+private var gActiveManagedPIDs = Set<pid_t>()
 private var gInstalledExitHooks = false
 
+private func registerManagedLlamaPID(_ pid: pid_t) {
+    guard pid > 0 else { return }
+    gManagedPIDLock.lock()
+    gActiveManagedPIDs.insert(pid)
+    gManagedPIDLock.unlock()
+}
+
+private func unregisterManagedLlamaPID(_ pid: pid_t) {
+    guard pid > 0 else { return }
+    gManagedPIDLock.lock()
+    gActiveManagedPIDs.remove(pid)
+    gManagedPIDLock.unlock()
+}
+
 private func terminateManagedLlamaAtExit() {
-    let pid = gManagedLlamaPID
-    if pid > 0 {
+    gManagedPIDLock.lock()
+    let pids = Array(gActiveManagedPIDs)
+    gActiveManagedPIDs.removeAll()
+    gManagedPIDLock.unlock()
+    for pid in pids where pid > 0 {
         kill(pid, SIGTERM)
-        gManagedLlamaPID = 0
     }
 }
 
@@ -38,6 +56,7 @@ public enum LlamaServerError: Error, LocalizedError {
 
 public actor LlamaServerManager {
     private var process: Process?
+    private var ownedPID: pid_t = 0
     private var stdoutPipe: Pipe?
     private var stderrPipe: Pipe?
     private var recentLogs: String = ""
@@ -147,10 +166,11 @@ public actor LlamaServerManager {
         }
 
         process = proc
+        ownedPID = proc.processIdentifier
         stdoutPipe = outPipe
         stderrPipe = errPipe
         boundPort = port
-        gManagedLlamaPID = proc.processIdentifier
+        registerManagedLlamaPID(ownedPID)
         isWarm = false
 
         let healthURL = URL(string: "http://127.0.0.1:\(port)/health")!
@@ -186,11 +206,14 @@ public actor LlamaServerManager {
                 }
             }
         }
+        if ownedPID > 0 {
+            unregisterManagedLlamaPID(ownedPID)
+            ownedPID = 0
+        }
         process = nil
         boundPort = nil
         isWarm = false
         recentLogs.removeAll(keepingCapacity: false)
-        gManagedLlamaPID = 0
     }
 
     /// Clears in-memory server logs and evicts stale conversation tokens from KV slot 0
@@ -302,14 +325,37 @@ public actor LlamaServerManager {
 
     private static func sweepOrphanProcesses(matchingPath path: String) {
         let escaped = NSRegularExpression.escapedPattern(for: path)
-        let pkill = Process()
-        pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-        pkill.arguments = ["-f", escaped]
-        pkill.standardOutput = Pipe()
-        pkill.standardError = Pipe()
-        try? pkill.run()
-        pkill.waitUntilExit()
-        Thread.sleep(forTimeInterval: 0.15)
+        let pgrep = Process()
+        pgrep.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        pgrep.arguments = ["-f", escaped]
+        let outPipe = Pipe()
+        pgrep.standardOutput = outPipe
+        pgrep.standardError = Pipe()
+        do {
+            try pgrep.run()
+        } catch {
+            return
+        }
+        pgrep.waitUntilExit()
+        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        guard let output = String(data: data, encoding: .utf8), !output.isEmpty else { return }
+
+        gManagedPIDLock.lock()
+        let active = gActiveManagedPIDs
+        gManagedPIDLock.unlock()
+
+        var killedAny = false
+        for line in output.split(whereSeparator: \.isNewline) {
+            if let pid = pid_t(line.trimmingCharacters(in: .whitespaces)),
+               pid > 0,
+               !active.contains(pid) {
+                kill(pid, SIGTERM)
+                killedAny = true
+            }
+        }
+        if killedAny {
+            Thread.sleep(forTimeInterval: 0.15)
+        }
     }
 
     private static func installExitHooksIfNeeded() {

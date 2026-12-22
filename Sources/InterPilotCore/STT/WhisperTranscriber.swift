@@ -18,12 +18,11 @@ public enum WhisperTranscriberError: Error, LocalizedError {
 
 public actor WhisperTranscriber {
     public static let defaultTechnicalPrompt =
-        "Senior software engineering interview in Indian, British, European, and American English. " +
-        "Terms: Java 21, JVM, virtual threads, HashMap, ConcurrentHashMap, CompletableFuture, " +
-        "Spring Boot, @Transactional, Hibernate, Microservices, Kafka, partition rebalancing, " +
-        "idempotency, transactional outbox, Saga, CQRS, Redis, cache stampede, CAP theorem, sharding, " +
-        "AWS, EKS, Lambda, S3, RDS, DynamoDB, PostgreSQL, B-tree index, MVCC, ACID, SQL, MySQL, " +
-        "NoSQL, Kubernetes, Python, GIL, asyncio, FastAPI, React.js, useEffect, useMemo, Fiber, REST API."
+        "Technical interview in Indian, British, European, and American English. " +
+        "Terms: Java 21, JVM, JDK, JRE, OOPs, HashMap, ConcurrentHashMap, ArrayList, LinkedList, " +
+        "Hashtable, HashSet, StringBuilder, StringBuffer, Spring Boot, @Transactional, HikariCP, " +
+        "ShedLock, Microservices, Kafka, rebalancing, idempotency, outbox, Saga, Redis, caching, " +
+        "AWS, EKS, RDS, DynamoDB, PostgreSQL, SQL, TRUNCATE, Python, GIL, React, useEffect, REST API."
 
     private var context: OpaquePointer?
     public private(set) var loadedModelVariant: WhisperModelVariant?
