@@ -80,6 +80,8 @@ public final class LLMStreamingClient: @unchecked Sendable {
                         "max_tokens": maxTokens,
                         "temperature": temperature,
                         "top_p": topP,
+                        "frequency_penalty": 0.28,
+                        "presence_penalty": 0.15,
                         "stream": true
                     ]
                     if let model, !model.isEmpty {

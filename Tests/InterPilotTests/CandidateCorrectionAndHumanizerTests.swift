@@ -136,4 +136,59 @@ Inline code `a--b` and `leverage()` must stay untouched.
         #expect(cleaned.contains("`a--b`"))
         #expect(cleaned.contains("`leverage()`"))
     }
+
+    @Test("AnswerHumanizer.humanizeVoiceAnswer removes question echo, unrequested sections/code, AI tails, and repeated sentences")
+    func voiceAnswerEliminatesEchoAndAppliesFullHumanizer() {
+        let q1 = "Suppose you have a Spring Boot application running in production. After a recent release, the startup time jumped to 45 seconds. How will you optimize it?"
+        let raw1 = """
+**Direct Answer:** Great question! To optimize the startup time of a Spring Boot application running in production after a recent release, I will inspect `/actuator/startup` first, highlighting slow bean initialization. I will inspect `/actuator/startup` first.
+
+**Key Points:**
+- **Lazy init:** It plays a crucial role in deferring unused beans.
+- **Auto-config:** I exclude unused starters that add a comprehensive set of checks.
+
+**Example:**
+```java
+public class HelloWorld {}
+```
+
+**Additional Information:**
+- Monitor startup time regularly.
+"""
+        let clean1 = AnswerHumanizer.humanizeVoiceAnswer(raw1, question: q1, isFinal: true)
+        #expect(clean1.hasPrefix("**Direct Answer:** I will inspect `/actuator/startup` first."))
+        #expect(!clean1.lowercased().contains("great question"))
+        #expect(!clean1.lowercased().contains("to optimize the startup time"))
+        #expect(!clean1.lowercased().contains("highlighting"))
+        #expect(!clean1.lowercased().contains("plays a crucial role"))
+        #expect(!clean1.lowercased().contains("comprehensive set of"))
+        #expect(!clean1.contains("HelloWorld"))
+        #expect(!clean1.contains("**Example:**"))
+        #expect(!clean1.contains("**Additional Information:**"))
+        #expect(clean1.components(separatedBy: "I will inspect `/actuator/startup` first").count == 2)
+
+        // Meta-explanation echo & vacuous "difference between ... lies in their" opener
+        let raw2 = "**Direct Answer:** When I explain the public static void main method in Java, I start by stating that it is the JVM entry point."
+        let clean2 = AnswerHumanizer.humanizeVoiceAnswer(raw2, question: "Explain public static void main in Java.", isFinal: true)
+        #expect(clean2 == "**Direct Answer:** It is the JVM entry point.")
+
+        let raw3 = "**Direct Answer:** The difference between JDK, JRE, and JVM lies in their scope and functionality. JDK includes `javac`, JRE holds runtime libraries, and JVM runs bytecode."
+        let clean3 = AnswerHumanizer.humanizeVoiceAnswer(raw3, question: "What is the difference between JDK, JRE, and JVM?", isFinal: true)
+        #expect(clean3.hasPrefix("**Direct Answer:** JDK includes `javac`"))
+        #expect(!clean3.lowercased().contains("lies in their"))
+
+        // Explicit code/SQL request MUST keep **Example:** fenced code block
+        let sqlQ = "Write a SQL query to find the second highest salary."
+        let sqlRaw = """
+**Direct Answer:** I use `DENSE_RANK()` to handle ties cleanly.
+
+**Example:**
+```sql
+SELECT salary FROM (SELECT salary, DENSE_RANK() OVER (ORDER BY salary DESC) AS rnk FROM emp) t WHERE rnk = 2;
+```
+"""
+        let sqlClean = AnswerHumanizer.humanizeVoiceAnswer(sqlRaw, question: sqlQ, isFinal: true)
+        #expect(sqlClean.contains("```sql"))
+        #expect(sqlClean.contains("DENSE_RANK()"))
+    }
 }

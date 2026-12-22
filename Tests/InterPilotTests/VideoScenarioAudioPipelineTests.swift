@@ -365,7 +365,10 @@ struct VideoScenarioAudioPipelineTests {
         #expect(ch2Card.question.lowercased().contains("startup") || ch2Card.question.lowercased().contains("start up"))
         let ch2Lower = ch2Card.answerMarkdown.lowercased()
         #expect(ch2Lower.contains("i will") || ch2Lower.contains("i would") || ch2Lower.contains("i'll") || ch2Lower.contains("i use") || ch2Lower.contains("i check") || ch2Lower.contains("i configure") || ch2Lower.contains("i enable"))
-        #expect(ch2Lower.contains("lazy") || ch2Lower.contains("auto") || ch2Lower.contains("actuator") || ch2Lower.contains("startup") || ch2Lower.contains("bean"))
+        #expect(ch2Lower.contains("lazy") || ch2Lower.contains("auto") || ch2Lower.contains("actuator") || ch2Lower.contains("startup") || ch2Lower.contains("bean") || ch2Lower.contains("config"))
+        #expect(!ch2Lower.contains("to optimize the startup time"))
+        #expect(!ch2Lower.contains("**additional information:**"))
+        #expect(!ch2Lower.contains("helloworld"))
 
         // --- Mock Candidate Mahabhu speaks on system audio -> must NOT create a new card ---
         let beforeCandidateAnswers = coordinator.answers
@@ -395,6 +398,8 @@ struct VideoScenarioAudioPipelineTests {
         #expect(ch3Lower.contains("i will") || ch3Lower.contains("i would") || ch3Lower.contains("i'll") || ch3Lower.contains("i use") || ch3Lower.contains("i evict") || ch3Lower.contains("i invalidate") || ch3Lower.contains("i configure"))
         #expect(ch3Lower.contains("cache") || ch3Lower.contains("evict") || ch3Lower.contains("ttl") || ch3Lower.contains("invalidat") || ch3Lower.contains("redis"))
         #expect(!ch3Lower.contains("lazy initialization") && !ch3Lower.contains("startup time"))
+        #expect(!ch3Lower.contains("to fix the caching issue"))
+        #expect(!ch3Lower.contains("**additional information:**"))
 
         await coordinator.shutdown()
     }
@@ -500,6 +505,8 @@ struct VideoScenarioAudioPipelineTests {
         #expect(q1Card.question.contains("JVM"))
         let a1Lower = q1Card.answerMarkdown.lowercased()
         #expect(a1Lower.contains("jdk") && a1Lower.contains("jvm"))
+        #expect(!a1Lower.contains("lies in their"))
+        #expect(!a1Lower.contains("**additional information:**"))
 
         // 2. Mock Candidate (Rishi) -> must NOT trigger a new card
         let countBeforeCand = coordinator.answers.count
@@ -520,6 +527,7 @@ struct VideoScenarioAudioPipelineTests {
         #expect(coordinator.answers.count == 1)
         #expect(q2Card.question.lowercased().contains("main"))
         #expect(!q2Card.answerMarkdown.lowercased().contains("jdk"))
+        #expect(!q2Card.answerMarkdown.lowercased().contains("when i explain"))
 
         // 4. Rapid 4-word pronoun follow-up ("Can we overload it?")
         try await pushAudio(q2FollowUpAudio)

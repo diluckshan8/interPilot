@@ -1452,10 +1452,15 @@ public final class InterviewSessionCoordinator: ObservableObject {
                                         buffer,
                                         kind: screenKind,
                                         isMultiQuestion: self.answers[idx].isMultiScreenQuestion,
+                                        question: self.answers[idx].question,
                                         isFinal: false
                                     )
                                 } else {
-                                    self.answers[idx].answerMarkdown = AnswerHumanizer.humanize(buffer, isFinal: false)
+                                    self.answers[idx].answerMarkdown = AnswerHumanizer.humanizeVoiceAnswer(
+                                        buffer,
+                                        question: self.answers[idx].question,
+                                        isFinal: false
+                                    )
                                 }
                                 if let ttft {
                                     self.answers[idx].ttftMs = ttft
@@ -1470,10 +1475,15 @@ public final class InterviewSessionCoordinator: ObservableObject {
                                         buffer,
                                         kind: screenKind,
                                         isMultiQuestion: self.answers[idx].isMultiScreenQuestion,
+                                        question: self.answers[idx].question,
                                         isFinal: true
                                     )
                                 } else {
-                                    finalMarkdown = AnswerHumanizer.humanize(buffer, isFinal: true)
+                                    finalMarkdown = AnswerHumanizer.humanizeVoiceAnswer(
+                                        buffer,
+                                        question: self.answers[idx].question,
+                                        isFinal: true
+                                    )
                                 }
                                 self.answers[idx].answerMarkdown = finalMarkdown
                                 self.answers[idx].isStreaming = false
