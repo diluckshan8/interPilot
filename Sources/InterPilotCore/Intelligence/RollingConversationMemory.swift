@@ -6,23 +6,33 @@ public struct ConversationTurn: Identifiable, Sendable, Equatable, Codable {
     public let text: String
     public let timestamp: Date
     public let similarityScore: Float?
+    public let interviewerIndex: Int?
 
     public init(
         id: UUID = UUID(),
         role: SpeakerRole,
         text: String,
         timestamp: Date = Date(),
-        similarityScore: Float? = nil
+        similarityScore: Float? = nil,
+        interviewerIndex: Int? = nil
     ) {
         self.id = id
         self.role = role
         self.text = text
         self.timestamp = timestamp
         self.similarityScore = similarityScore
+        self.interviewerIndex = interviewerIndex
     }
 
     public var labeledText: String {
         "[\(role.rawValue)] \(text)"
+    }
+
+    public func formattedTurn(isPanel: Bool) -> String {
+        if role == .interviewer, isPanel, let idx = interviewerIndex {
+            return "[Interviewer \(idx)] \(text)"
+        }
+        return labeledText
     }
 }
 
@@ -68,7 +78,14 @@ public final class RollingConversationMemory: @unchecked Sendable {
         return summaryEntries.map(\.bullet).joined(separator: "\n")
     }
 
-    public func append(role: SpeakerRole, text: String, timestamp: Date = Date(), similarityScore: Float? = nil, systemPromptTokens: Int = 260) {
+    public func append(
+        role: SpeakerRole,
+        text: String,
+        timestamp: Date = Date(),
+        similarityScore: Float? = nil,
+        interviewerIndex: Int? = nil,
+        systemPromptTokens: Int = 260
+    ) {
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
 
@@ -76,7 +93,13 @@ public final class RollingConversationMemory: @unchecked Sendable {
         defer { lock.unlock() }
 
         _ = pruneExpiredLocked(olderThan: maxTurnAgeSeconds, now: timestamp)
-        let turn = ConversationTurn(role: role, text: cleaned, timestamp: timestamp, similarityScore: similarityScore)
+        let turn = ConversationTurn(
+            role: role,
+            text: cleaned,
+            timestamp: timestamp,
+            similarityScore: similarityScore,
+            interviewerIndex: role == .interviewer ? interviewerIndex : nil
+        )
         turns.append(turn)
         compactLocked(systemPromptTokens: systemPromptTokens)
     }
@@ -97,6 +120,7 @@ public final class RollingConversationMemory: @unchecked Sendable {
     public func correctLatestInterviewerTurn(
         with correctedQuestion: String,
         timestamp: Date = Date(),
+        interviewerIndex: Int? = nil,
         systemPromptTokens: Int = 260
     ) {
         let cleaned = correctedQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -113,10 +137,16 @@ public final class RollingConversationMemory: @unchecked Sendable {
                 role: .interviewer,
                 text: cleaned,
                 timestamp: timestamp,
-                similarityScore: existing.similarityScore
+                similarityScore: existing.similarityScore,
+                interviewerIndex: interviewerIndex ?? existing.interviewerIndex
             )
         } else {
-            turns.append(ConversationTurn(role: .interviewer, text: cleaned, timestamp: timestamp))
+            turns.append(ConversationTurn(
+                role: .interviewer,
+                text: cleaned,
+                timestamp: timestamp,
+                interviewerIndex: interviewerIndex
+            ))
         }
         compactLocked(systemPromptTokens: systemPromptTokens)
     }
@@ -173,7 +203,8 @@ public final class RollingConversationMemory: @unchecked Sendable {
                     role: last.role,
                     text: truncated,
                     timestamp: last.timestamp,
-                    similarityScore: last.similarityScore
+                    similarityScore: last.similarityScore,
+                    interviewerIndex: last.interviewerIndex
                 )
             }
         }

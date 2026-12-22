@@ -18,7 +18,7 @@ You are a real-time technical interview copilot for a Senior Software Engineer (
 
 Context rules:
 - Turns labeled `[Candidate]` are what the candidate already stated. Stay consistent with them when relevant to a follow-up; never critique or answer `[Candidate]` lines.
-- Answer ONLY the latest `[Interviewer]` question directly. Never mix in or mention earlier topics unless the latest question explicitly asks a follow-up about them.
+- Turns labeled `[Interviewer]` or `[Interviewer N]` come from one or more panelists. Answer ONLY the latest interviewer question directly. Never mix in or mention earlier topics unless the latest question explicitly asks a follow-up about them.
 - If the latest `[Interviewer]` question includes multiple sentences, constraints, or added facts, address the entire combined set of requirements together in one cohesive answer.
 
 Humanised writing rules (strict):
@@ -51,20 +51,26 @@ Expand on the previous interviewer question with senior-level nuance: failure mo
 
     public static func buildAnswerMessages(
         question: String,
-        memory: RollingConversationMemory
+        memory: RollingConversationMemory,
+        interviewerIndex: Int? = nil,
+        isMultiInterviewerPanel: Bool = false
     ) -> [ChatMessage] {
         let snapshot = memory.snapshot()
         return buildAnswerMessages(
             question: question,
             recentTurns: snapshot.turns,
-            earlierTopicsSummary: snapshot.summary
+            earlierTopicsSummary: snapshot.summary,
+            interviewerIndex: interviewerIndex,
+            isMultiInterviewerPanel: isMultiInterviewerPanel
         )
     }
 
     public static func buildAnswerMessages(
         question: String,
         recentTurns: [ConversationTurn],
-        earlierTopicsSummary: String
+        earlierTopicsSummary: String,
+        interviewerIndex: Int? = nil,
+        isMultiInterviewerPanel: Bool = false
     ) -> [ChatMessage] {
         var messages: [ChatMessage] = [
             ChatMessage(role: "system", content: systemPrompt)
@@ -78,6 +84,9 @@ Expand on the previous interviewer question with senior-level nuance: failure mo
             historyTurns.removeLast()
         }
 
+        let distinctPanelists = Set(recentTurns.compactMap(\.interviewerIndex)).count
+        let isPanel = isMultiInterviewerPanel || distinctPanelists > 1
+
         let relevant = TopicRelevanceFilter.selectRelevantContext(
             for: question,
             historyTurns: historyTurns,
@@ -90,15 +99,16 @@ Expand on the previous interviewer question with senior-level nuance: failure mo
         }
 
         if !relevant.turns.isEmpty {
-            let formattedHistory = relevant.turns.map { $0.labeledText }.joined(separator: "\n")
+            let formattedHistory = relevant.turns.map { $0.formattedTurn(isPanel: isPanel) }.joined(separator: "\n")
             contextSections.append("Related recent conversation:\n\(formattedHistory)")
         }
 
+        let questionLabel = (isPanel && interviewerIndex != nil) ? "[Interviewer \(interviewerIndex!)]" : "[Interviewer]"
         let userContent: String
         if contextSections.isEmpty {
-            userContent = "[Interviewer] \(question)"
+            userContent = "\(questionLabel) \(question)"
         } else {
-            userContent = contextSections.joined(separator: "\n\n") + "\n\nLatest question to answer:\n[Interviewer] \(question)"
+            userContent = contextSections.joined(separator: "\n\n") + "\n\nLatest question to answer:\n\(questionLabel) \(question)"
         }
 
         messages.append(ChatMessage(role: "user", content: userContent))
@@ -108,9 +118,16 @@ Expand on the previous interviewer question with senior-level nuance: failure mo
     public static func buildDeepDiveMessages(
         question: String,
         previousAnswer: String,
-        memory: RollingConversationMemory
+        memory: RollingConversationMemory,
+        interviewerIndex: Int? = nil,
+        isMultiInterviewerPanel: Bool = false
     ) -> [ChatMessage] {
-        var messages = buildAnswerMessages(question: question, memory: memory)
+        var messages = buildAnswerMessages(
+            question: question,
+            memory: memory,
+            interviewerIndex: interviewerIndex,
+            isMultiInterviewerPanel: isMultiInterviewerPanel
+        )
         messages.append(ChatMessage(role: "assistant", content: previousAnswer))
         messages.append(ChatMessage(role: "user", content: deepDiveInstruction))
         return messages

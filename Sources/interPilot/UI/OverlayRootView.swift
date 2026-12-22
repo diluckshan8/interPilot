@@ -254,6 +254,7 @@ public struct OverlayRootView: View {
                             AnswerCardView(
                                 card: card,
                                 isTopCard: idx == 0,
+                                showInterviewerBadge: coordinator.detectedInterviewerCount > 1,
                                 onExpand: { coordinator.expandAnswer(id: card.id) }
                             )
                         }

@@ -44,7 +44,8 @@ public enum InterviewerContinuationMerger {
         existingParts: [String],
         timeSinceLastInterviewerPart: TimeInterval,
         hasCandidateAnsweredSinceTopCard: Bool,
-        similarityThreshold: Double = 0.85
+        similarityThreshold: Double = 0.85,
+        isSameInterviewer: Bool = true
     ) -> ContinuationDecision {
         guard !existingParts.isEmpty,
               !hasCandidateAnsweredSinceTopCard,
@@ -104,6 +105,15 @@ public enum InterviewerContinuationMerger {
 
         let isConstraintScale = hasDigit && !looksLikeStandaloneNewQuestion
         let isSameTopicModifier = (sharesSubject || hasBackRef) && (hasLeadingMarker || hasInlineMarker)
+
+        if !isSameInterviewer {
+            let allowsCrossSpeakerMerge =
+                (isConstraintScale && !trimmed.contains("?") && !looksLikeStandaloneNewQuestion)
+                || (sharesSubject && (hasLeadingMarker || isConstraintScale) && !looksLikeStandaloneNewQuestion)
+            if !allowsCrossSpeakerMerge {
+                return .handleAsStandaloneUtterance
+            }
+        }
 
         if hasLeadingMarker || hasInlineMarker || isConstraintScale || isSameTopicModifier {
             var updated = existingParts

@@ -5,11 +5,18 @@ import SwiftUI
 public struct AnswerCardView: View {
     public let card: AnswerCardModel
     public let isTopCard: Bool
+    public let showInterviewerBadge: Bool
     public let onExpand: () -> Void
 
-    public init(card: AnswerCardModel, isTopCard: Bool, onExpand: @escaping () -> Void) {
+    public init(
+        card: AnswerCardModel,
+        isTopCard: Bool,
+        showInterviewerBadge: Bool = false,
+        onExpand: @escaping () -> Void
+    ) {
         self.card = card
         self.isTopCard = isTopCard
+        self.showInterviewerBadge = showInterviewerBadge
         self.onExpand = onExpand
     }
 
@@ -36,6 +43,16 @@ public struct AnswerCardView: View {
                         .padding(.vertical, 2)
                         .background(Color(red: 0.72, green: 0.65, blue: 1.0).opacity(0.18))
                         .clipShape(Capsule())
+                } else if showInterviewerBadge, let idx = card.interviewerIndex {
+                    let badgeColor = panelistColor(for: idx)
+                    Text("INT \(idx)")
+                        .font(.system(size: 8.8, weight: .semibold, design: .monospaced))
+                        .foregroundColor(badgeColor)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(badgeColor.opacity(0.16))
+                        .clipShape(Capsule())
+                        .help("Asked by Interviewer \(idx)")
                 }
 
                 if card.addedFactsCount > 0 {
@@ -134,5 +151,14 @@ public struct AnswerCardView: View {
                     lineWidth: isTopCard ? 1.0 : 0.7
                 )
         )
+    }
+
+    private func panelistColor(for index: Int) -> Color {
+        switch index {
+        case 1: return Color(red: 0.36, green: 0.82, blue: 0.98)
+        case 2: return Color(red: 0.74, green: 0.66, blue: 1.0)
+        case 3: return Color(red: 0.98, green: 0.78, blue: 0.38)
+        default: return Color(red: 0.38, green: 0.90, blue: 0.82)
+        }
     }
 }

@@ -11,6 +11,7 @@ public struct AnswerCardModel: Identifiable, Sendable, Equatable {
     public var isStreaming: Bool
     public var isExpanded: Bool
     public var wasCorrectedByCandidate: Bool
+    public var interviewerIndex: Int?
     public var screenCaptureBadge: String?
     public var screenProblemKind: ScreenProblemKind?
     public var isMultiScreenQuestion: Bool
@@ -29,6 +30,7 @@ public struct AnswerCardModel: Identifiable, Sendable, Equatable {
         isStreaming: Bool = true,
         isExpanded: Bool = false,
         wasCorrectedByCandidate: Bool = false,
+        interviewerIndex: Int? = nil,
         screenCaptureBadge: String? = nil,
         screenProblemKind: ScreenProblemKind? = nil,
         isMultiScreenQuestion: Bool = false,
@@ -46,6 +48,7 @@ public struct AnswerCardModel: Identifiable, Sendable, Equatable {
         self.isStreaming = isStreaming
         self.isExpanded = isExpanded
         self.wasCorrectedByCandidate = wasCorrectedByCandidate
+        self.interviewerIndex = interviewerIndex
         self.screenCaptureBadge = screenCaptureBadge
         self.screenProblemKind = screenProblemKind
         self.isMultiScreenQuestion = isMultiScreenQuestion
@@ -62,6 +65,7 @@ public struct TranscriptEntry: Identifiable, Sendable, Equatable {
     public let text: String
     public let similarityScore: Float?
     public let triggeredAnswer: Bool
+    public let interviewerIndex: Int?
     public let timestamp: Date
 
     public init(
@@ -70,6 +74,7 @@ public struct TranscriptEntry: Identifiable, Sendable, Equatable {
         text: String,
         similarityScore: Float? = nil,
         triggeredAnswer: Bool = false,
+        interviewerIndex: Int? = nil,
         timestamp: Date = Date()
     ) {
         self.id = id
@@ -77,7 +82,16 @@ public struct TranscriptEntry: Identifiable, Sendable, Equatable {
         self.text = text
         self.similarityScore = similarityScore
         self.triggeredAnswer = triggeredAnswer
+        self.interviewerIndex = interviewerIndex
         self.timestamp = timestamp
+    }
+
+    public func speakerTag(totalPanelists: Int) -> String {
+        guard role == .interviewer else { return "[YOU]" }
+        if totalPanelists > 1, let idx = interviewerIndex {
+            return "[INT \(idx)]"
+        }
+        return "[INT]"
     }
 }
 
@@ -87,6 +101,7 @@ public final class InterviewSessionCoordinator: ObservableObject {
     public let voiceprintStore: VoiceprintStore
     public let memory: RollingConversationMemory
     public let questionDetector: QuestionDetector
+    public let panelTracker = InterviewerPanelTracker()
     public let whisper = WhisperTranscriber()
     public let llamaServer = LlamaServerManager()
     public let llmClient = LLMStreamingClient()
@@ -122,6 +137,8 @@ public final class InterviewSessionCoordinator: ObservableObject {
     // Question-completion hold buffer: keeps unfinished interviewer utterances pending until speech completes.
     private var pendingInterviewerChunks: [String] = []
     private var pendingInterviewerSimilarity: Float?
+    private var pendingInterviewerIndex: Int?
+    private var lastCommittedInterviewerIndex: Int?
     private var pendingInterviewerFlushTask: Task<Void, Never>?
     private var pendingHoldStartedAt: Date = .distantPast
     private let maxPendingChunks = 4
@@ -137,6 +154,9 @@ public final class InterviewSessionCoordinator: ObservableObject {
     @Published public var systemLevel: Float = 0
     @Published public var latestSimilarityScore: Float?
     @Published public var latestMatchedRole: SpeakerRole?
+    @Published public var detectedInterviewerCount: Int = 0
+    @Published public var latestInterviewerIndex: Int?
+    @Published public var partialInterviewerIndex: Int?
     @Published public var lastTTFTMs: Int?
     @Published public var isEnrolled = false
     @Published public var answers: [AnswerCardModel] = []
@@ -232,6 +252,12 @@ public final class InterviewSessionCoordinator: ObservableObject {
             latestInterviewerTranscript = nil
             lastInterviewerRawText = ""
             hasCandidateAnsweredSinceTopCard = false
+        }
+
+        _ = panelTracker.pruneExpired(olderThan: maxAgeSeconds, now: now)
+        if answers.isEmpty && transcriptEntries.isEmpty {
+            detectedInterviewerCount = panelTracker.detectedInterviewerCount
+            latestInterviewerIndex = panelTracker.latestActiveIndex
         }
 
         let totalRemoved = memRemoved + transcriptsRemoved + answersRemoved
@@ -381,10 +407,15 @@ public final class InterviewSessionCoordinator: ObservableObject {
         clearSTTSchedulerAndPendingTurn()
         memory.clear()
         questionDetector.clear()
+        panelTracker.reset()
         answers.removeAll(keepingCapacity: false)
         transcriptEntries.removeAll(keepingCapacity: false)
         partialTranscript = nil
+        partialInterviewerIndex = nil
         latestInterviewerTranscript = nil
+        latestInterviewerIndex = nil
+        lastCommittedInterviewerIndex = nil
+        detectedInterviewerCount = 0
         hasCandidateAnsweredSinceTopCard = false
         lastInterviewerSegmentAt = .distantPast
         lastInterviewerRawText = ""
@@ -416,15 +447,19 @@ public final class InterviewSessionCoordinator: ObservableObject {
             pendingInterviewerFlushTask = nil
             let combined = InterviewerContinuationMerger.joinParts(pendingInterviewerChunks)
             let sim = pendingInterviewerSimilarity
+            let idx = pendingInterviewerIndex
             pendingInterviewerChunks.removeAll(keepingCapacity: false)
             pendingInterviewerSimilarity = nil
+            pendingInterviewerIndex = nil
+            partialInterviewerIndex = nil
             partialTranscript = nil
             if !combined.isEmpty {
                 handleFinalTranscript(
                     role: .interviewer,
                     text: combined,
                     similarityScore: sim,
-                    forceTrigger: true
+                    forceTrigger: true,
+                    interviewerIndex: idx
                 )
                 return
             }
@@ -433,12 +468,13 @@ public final class InterviewSessionCoordinator: ObservableObject {
         if let text = latestInterviewerTranscript ?? memory.latestTurn(for: .interviewer)?.text,
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             _ = questionDetector.evaluate(text: text, forceTrigger: true)
-            triggerAnswerGeneration(for: text)
+            triggerAnswerGeneration(for: text, interviewerIndex: lastCommittedInterviewerIndex ?? latestInterviewerIndex)
             return
         }
 
         // If interviewer is mid-utterance, transcribe active speech snapshot immediately
         if let activeSpeech = audioPipeline?.activeInterviewerSpeechSnapshot() {
+            let fallbackIdx = pendingInterviewerIndex ?? latestInterviewerIndex
             Task {
                 if let text = try? await whisper.transcribe(samples16k: activeSpeech, isPartial: false),
                    !text.isEmpty {
@@ -446,7 +482,8 @@ public final class InterviewSessionCoordinator: ObservableObject {
                         role: .interviewer,
                         text: text,
                         similarityScore: nil,
-                        forceTrigger: true
+                        forceTrigger: true,
+                        interviewerIndex: fallbackIdx
                     )
                 }
             }
@@ -470,7 +507,9 @@ public final class InterviewSessionCoordinator: ObservableObject {
             messages = PromptBuilder.buildDeepDiveMessages(
                 question: card.question,
                 previousAnswer: card.answerMarkdown,
-                memory: memory
+                memory: memory,
+                interviewerIndex: card.interviewerIndex,
+                isMultiInterviewerPanel: detectedInterviewerCount > 1
             )
         }
         answers[index].isStreaming = true
@@ -638,6 +677,8 @@ public final class InterviewSessionCoordinator: ObservableObject {
         pendingInterviewerFlushTask = nil
         pendingInterviewerChunks.removeAll(keepingCapacity: false)
         pendingInterviewerSimilarity = nil
+        pendingInterviewerIndex = nil
+        partialInterviewerIndex = nil
         pendingHoldStartedAt = .distantPast
     }
 
@@ -695,6 +736,7 @@ public final class InterviewSessionCoordinator: ObservableObject {
         role: SpeakerRole,
         text: String,
         similarityScore: Float?,
+        interviewerIndex: Int? = nil,
         settleCompleteDelaySeconds: TimeInterval = 0.22
     ) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -712,6 +754,19 @@ public final class InterviewSessionCoordinator: ObservableObject {
             return
         }
 
+        if let idx = interviewerIndex {
+            detectedInterviewerCount = max(detectedInterviewerCount, panelTracker.detectedInterviewerCount, idx)
+            latestInterviewerIndex = idx
+        }
+
+        // Speaker-change turn isolation: never concatenate two different interviewers' speech into one prompt.
+        if !pendingInterviewerChunks.isEmpty,
+           let activeIdx = pendingInterviewerIndex,
+           let incomingIdx = interviewerIndex,
+           activeIdx != incomingIdx {
+            flushPendingInterviewerChunksNow()
+        }
+
         let lower = trimmed.lowercased()
         let normalized = QuestionDetector.normalize(trimmed)
         let isTopicSwitch = Self.explicitTopicSwitchPrefixes.contains { prefix in
@@ -722,6 +777,7 @@ public final class InterviewSessionCoordinator: ObservableObject {
             pendingInterviewerFlushTask = nil
             pendingInterviewerChunks.removeAll(keepingCapacity: false)
             pendingInterviewerSimilarity = nil
+            pendingInterviewerIndex = nil
         }
 
         // Ignore duplicate stutter inside active hold buffer
@@ -736,6 +792,8 @@ public final class InterviewSessionCoordinator: ObservableObject {
         }
         pendingInterviewerChunks.append(trimmed)
         pendingInterviewerSimilarity = similarityScore
+        pendingInterviewerIndex = interviewerIndex ?? pendingInterviewerIndex
+        partialInterviewerIndex = pendingInterviewerIndex
 
         let combined = InterviewerContinuationMerger.joinParts(pendingInterviewerChunks)
         partialTranscript = (role: .interviewer, text: combined + " …")
@@ -787,8 +845,11 @@ public final class InterviewSessionCoordinator: ObservableObject {
 
         let combined = InterviewerContinuationMerger.joinParts(pendingInterviewerChunks)
         let sim = pendingInterviewerSimilarity
+        let idx = pendingInterviewerIndex
         pendingInterviewerChunks.removeAll(keepingCapacity: false)
         pendingInterviewerSimilarity = nil
+        pendingInterviewerIndex = nil
+        partialInterviewerIndex = nil
         pendingHoldStartedAt = .distantPast
         partialTranscript = nil
 
@@ -797,21 +858,24 @@ public final class InterviewSessionCoordinator: ObservableObject {
             role: .interviewer,
             text: combined,
             similarityScore: sim,
-            forceTrigger: false
+            forceTrigger: false,
+            interviewerIndex: idx
         )
     }
 
     private func processSpeechSegment(_ event: SpeechSegmentEvent) async {
-        // 1. Speaker verification via voiceprint cosine similarity
+        // 1. Speaker embedding extraction for candidate voiceprint filtering and multi-interviewer panel clustering
+        var extractedEmbedding: [Float]?
         var similarity: Float?
-        if let verifier = speakerVerifier, let enrolled = enrolledVoiceprint {
-            if event.samples16k.count >= SpeakerVerifier.minimumSamples {
-                let embedding = await Task.detached(priority: .userInitiated) {
-                    verifier.extractEmbedding(samples16kMono: event.samples16k)
-                }.value
-                if let embedding {
-                    similarity = SpeakerVerifier.cosineSimilarity(embedding, enrolled.embedding)
-                }
+        if let verifier = speakerVerifier,
+           event.samples16k.count >= SpeakerVerifier.minimumSamples,
+           (enrolledVoiceprint != nil || (event.source == .systemAudio && !event.isPartial)) {
+            let embedding = await Task.detached(priority: .userInitiated) {
+                verifier.extractEmbedding(samples16kMono: event.samples16k)
+            }.value
+            extractedEmbedding = embedding
+            if let enrolled = enrolledVoiceprint, let embedding {
+                similarity = SpeakerVerifier.cosineSimilarity(embedding, enrolled.embedding)
             }
         }
 
@@ -869,6 +933,18 @@ public final class InterviewSessionCoordinator: ObservableObject {
             recentSystemTranscripts.append((normalized: normalizedText, timestamp: now))
         }
 
+        var segmentInterviewerIndex: Int?
+        if decision.role == .interviewer && !event.isPartial {
+            let identity = panelTracker.identifyOrRegister(
+                embedding: extractedEmbedding,
+                segmentSampleCount: event.samples16k.count,
+                now: now
+            )
+            segmentInterviewerIndex = identity.index
+            detectedInterviewerCount = max(detectedInterviewerCount, identity.totalPanelists)
+            latestInterviewerIndex = identity.index
+        }
+
         latestSimilarityScore = similarity
         latestMatchedRole = decision.role
 
@@ -878,7 +954,8 @@ public final class InterviewSessionCoordinator: ObservableObject {
                     role: decision.role,
                     text: text,
                     similarityScore: similarity,
-                    triggeredAnswer: false
+                    triggeredAnswer: false,
+                    interviewerIndex: segmentInterviewerIndex
                 )
                 transcriptEntries.append(entry)
                 if transcriptEntries.count > 60 {
@@ -889,15 +966,18 @@ public final class InterviewSessionCoordinator: ObservableObject {
         }
 
         if event.isPartial {
+            partialInterviewerIndex = (decision.role == .interviewer) ? (pendingInterviewerIndex ?? latestInterviewerIndex) : nil
             partialTranscript = (role: decision.role, text: text)
             return
         }
 
         partialTranscript = nil
+        partialInterviewerIndex = nil
         ingestLiveSpeechTranscript(
             role: decision.role,
             text: text,
-            similarityScore: similarity
+            similarityScore: similarity,
+            interviewerIndex: segmentInterviewerIndex
         )
     }
 
@@ -905,7 +985,8 @@ public final class InterviewSessionCoordinator: ObservableObject {
         role: SpeakerRole,
         text: String,
         similarityScore: Float?,
-        forceTrigger: Bool
+        forceTrigger: Bool,
+        interviewerIndex: Int? = nil
     ) {
         if role == .candidate {
             let topAge = answers.first.map { Date().timeIntervalSince($0.timestamp) }
@@ -960,59 +1041,72 @@ public final class InterviewSessionCoordinator: ObservableObject {
         }
 
         // Interviewer utterance: check if this adds facts/constraints onto an unanswered active question
+        let effectiveInterviewerIndex = interviewerIndex ?? latestInterviewerIndex
+        lastCommittedInterviewerIndex = effectiveInterviewerIndex
         let gapSinceLastInterviewer = Date().timeIntervalSince(lastInterviewerSegmentAt)
         lastInterviewerSegmentAt = Date()
         lastInterviewerRawText = text
 
         if !forceTrigger,
            let topCard = answers.first,
-           topCard.screenCaptureBadge == nil,
-           case .mergeIntoActiveCard(let combinedQuestion, let updatedParts, let addedCount) = InterviewerContinuationMerger.evaluate(
-               newUtterance: text,
-               existingParts: topCard.questionParts,
-               timeSinceLastInterviewerPart: gapSinceLastInterviewer,
-               hasCandidateAnsweredSinceTopCard: hasCandidateAnsweredSinceTopCard
-           ) {
-            latestInterviewerTranscript = combinedQuestion
-            memory.correctLatestInterviewerTurn(
-                with: combinedQuestion,
-                systemPromptTokens: PromptBuilder.systemPromptTokenEstimate
-            )
-            questionDetector.recordTriggered(text: text)
-            questionDetector.recordTriggered(text: combinedQuestion)
+           topCard.screenCaptureBadge == nil {
+            let isSameInterviewer = (topCard.interviewerIndex == nil || effectiveInterviewerIndex == nil || topCard.interviewerIndex == effectiveInterviewerIndex)
+            if case .mergeIntoActiveCard(let combinedQuestion, let updatedParts, let addedCount) = InterviewerContinuationMerger.evaluate(
+                newUtterance: text,
+                existingParts: topCard.questionParts,
+                timeSinceLastInterviewerPart: gapSinceLastInterviewer,
+                hasCandidateAnsweredSinceTopCard: hasCandidateAnsweredSinceTopCard,
+                isSameInterviewer: isSameInterviewer
+            ) {
+                latestInterviewerTranscript = combinedQuestion
+                memory.correctLatestInterviewerTurn(
+                    with: combinedQuestion,
+                    interviewerIndex: topCard.interviewerIndex ?? effectiveInterviewerIndex,
+                    systemPromptTokens: PromptBuilder.systemPromptTokenEstimate
+                )
+                questionDetector.recordTriggered(text: text)
+                questionDetector.recordTriggered(text: combinedQuestion)
 
-            let cardID = answers[0].id
-            answers[0].question = combinedQuestion
-            answers[0].questionParts = updatedParts
-            answers[0].addedFactsCount = addedCount
-            answers[0].answerMarkdown = ""
-            answers[0].isStreaming = true
-            answers[0].isExpanded = false
-            answers[0].ttftMs = nil
-            answers[0].totalMs = nil
-            answers[0].errorText = nil
+                let cardID = answers[0].id
+                answers[0].question = combinedQuestion
+                answers[0].questionParts = updatedParts
+                answers[0].addedFactsCount = addedCount
+                answers[0].answerMarkdown = ""
+                answers[0].isStreaming = true
+                answers[0].isExpanded = false
+                answers[0].ttftMs = nil
+                answers[0].totalMs = nil
+                answers[0].errorText = nil
 
-            let messages = PromptBuilder.buildAnswerMessages(question: combinedQuestion, memory: memory)
-            let reloadMaxTokens = min(340, settings.defaultMaxTokens + 60)
-            streamIntoCard(cardID: cardID, messages: messages, maxTokens: reloadMaxTokens, append: false)
+                let messages = PromptBuilder.buildAnswerMessages(
+                    question: combinedQuestion,
+                    memory: memory,
+                    interviewerIndex: answers[0].interviewerIndex ?? effectiveInterviewerIndex,
+                    isMultiInterviewerPanel: detectedInterviewerCount > 1
+                )
+                let reloadMaxTokens = min(340, settings.defaultMaxTokens + 60)
+                streamIntoCard(cardID: cardID, messages: messages, maxTokens: reloadMaxTokens, append: false)
 
-            let entry = TranscriptEntry(
-                role: .interviewer,
-                text: "+ Added: \(text)",
-                similarityScore: similarityScore,
-                triggeredAnswer: true
-            )
-            transcriptEntries.append(entry)
-            if transcriptEntries.count > 60 {
-                transcriptEntries.removeFirst(transcriptEntries.count - 60)
+                let entry = TranscriptEntry(
+                    role: .interviewer,
+                    text: "+ Added: \(text)",
+                    similarityScore: similarityScore,
+                    triggeredAnswer: true,
+                    interviewerIndex: effectiveInterviewerIndex
+                )
+                transcriptEntries.append(entry)
+                if transcriptEntries.count > 60 {
+                    transcriptEntries.removeFirst(transcriptEntries.count - 60)
+                }
+                return
             }
-            return
         }
 
         memory.append(
             role: role,
             text: text,
             similarityScore: similarityScore,
+            interviewerIndex: effectiveInterviewerIndex,
             systemPromptTokens: PromptBuilder.systemPromptTokenEstimate
         )
 
@@ -1022,14 +1116,15 @@ public final class InterviewSessionCoordinator: ObservableObject {
         if eval.shouldTrigger {
             triggered = true
             hasCandidateAnsweredSinceTopCard = false
-            triggerAnswerGeneration(for: text)
+            triggerAnswerGeneration(for: text, interviewerIndex: effectiveInterviewerIndex)
         }
 
         let entry = TranscriptEntry(
             role: role,
             text: text,
             similarityScore: similarityScore,
-            triggeredAnswer: triggered
+            triggeredAnswer: triggered,
+            interviewerIndex: effectiveInterviewerIndex
         )
         transcriptEntries.append(entry)
         if transcriptEntries.count > 60 {
@@ -1040,6 +1135,7 @@ public final class InterviewSessionCoordinator: ObservableObject {
     private func applyCandidateCorrectedQuestion(_ cleanQuestion: String, replaceTopCard: Bool) {
         if replaceTopCard, !answers.isEmpty {
             let cardID = answers[0].id
+            let targetInterviewerIndex = answers[0].interviewerIndex
             answers[0].question = cleanQuestion
             answers[0].questionParts = [cleanQuestion]
             answers[0].addedFactsCount = 0
@@ -1050,27 +1146,46 @@ public final class InterviewSessionCoordinator: ObservableObject {
             answers[0].ttftMs = nil
             answers[0].totalMs = nil
             answers[0].errorText = nil
-            let messages = PromptBuilder.buildAnswerMessages(question: cleanQuestion, memory: memory)
+            let messages = PromptBuilder.buildAnswerMessages(
+                question: cleanQuestion,
+                memory: memory,
+                interviewerIndex: targetInterviewerIndex,
+                isMultiInterviewerPanel: detectedInterviewerCount > 1
+            )
             streamIntoCard(cardID: cardID, messages: messages, maxTokens: settings.defaultMaxTokens, append: false)
         } else {
-            let card = AnswerCardModel(question: cleanQuestion, wasCorrectedByCandidate: true)
+            let card = AnswerCardModel(
+                question: cleanQuestion,
+                wasCorrectedByCandidate: true,
+                interviewerIndex: latestInterviewerIndex
+            )
             answers.insert(card, at: 0)
             if answers.count > 25 {
                 answers.removeLast(answers.count - 25)
             }
-            let messages = PromptBuilder.buildAnswerMessages(question: cleanQuestion, memory: memory)
+            let messages = PromptBuilder.buildAnswerMessages(
+                question: cleanQuestion,
+                memory: memory,
+                interviewerIndex: card.interviewerIndex,
+                isMultiInterviewerPanel: detectedInterviewerCount > 1
+            )
             streamIntoCard(cardID: card.id, messages: messages, maxTokens: settings.defaultMaxTokens, append: false)
         }
     }
 
-    private func triggerAnswerGeneration(for question: String) {
-        let card = AnswerCardModel(question: question)
+    private func triggerAnswerGeneration(for question: String, interviewerIndex: Int? = nil) {
+        let card = AnswerCardModel(question: question, interviewerIndex: interviewerIndex)
         answers.insert(card, at: 0) // Reverse-chronological: newest pinned at top
         if answers.count > 25 {
             answers.removeLast(answers.count - 25)
         }
 
-        let messages = PromptBuilder.buildAnswerMessages(question: question, memory: memory)
+        let messages = PromptBuilder.buildAnswerMessages(
+            question: question,
+            memory: memory,
+            interviewerIndex: interviewerIndex,
+            isMultiInterviewerPanel: detectedInterviewerCount > 1
+        )
         streamIntoCard(cardID: card.id, messages: messages, maxTokens: settings.defaultMaxTokens, append: false)
     }
 

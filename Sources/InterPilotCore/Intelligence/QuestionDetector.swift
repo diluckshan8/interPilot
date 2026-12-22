@@ -84,6 +84,17 @@ public final class QuestionDetector: @unchecked Sendable {
         "bye", "thank you so much", "perfect", "wonderful", "understood", "fair enough"
     ]
 
+    private static let panelHandoffAndLogisticsCues: [String] = [
+        "over to you", "pass it to", "hand it over", "hand over to",
+        "do you want to go next", "want to go next", "would you like to go next", "you want to go next",
+        "want to take the next", "want to ask the next", "go ahead with your questions", "take it from here",
+        "any questions from your side", "anything from your side", "anything else from your side", "questions from your end",
+        "good on my end", "good from my side", "done from my side", "all from my side",
+        "thats it from my side", "that is it from my side",
+        "you are on mute", "youre on mute", "still on mute", "think youre on mute",
+        "am i audible", "are we audible", "can you see my screen", "is my screen visible", "able to see my screen"
+    ]
+
     public init(dedupWindowSeconds: TimeInterval = 10.0, similarityThreshold: Double = 0.85) {
         self.dedupWindowSeconds = dedupWindowSeconds
         self.similarityThreshold = similarityThreshold
@@ -142,6 +153,9 @@ public final class QuestionDetector: @unchecked Sendable {
 
         // 3. Technical keyword density & intent scoring
         let matchedKeywords = words.filter { Self.technicalKeywords.contains($0) }
+        if Self.isPanelHandoffOrLogistics(normalized, hasTechnicalKeyword: !matchedKeywords.isEmpty) {
+            return .ignore(reason: "Panel handoff or call logistics")
+        }
         let startsWithInterrogative = Self.interrogativePrefixes.contains { prefix in
             normalized.hasPrefix(prefix + " ") || normalized == prefix
         }
@@ -193,6 +207,11 @@ public final class QuestionDetector: @unchecked Sendable {
 
     public static func isPureBackchannel(_ normalized: String) -> Bool {
         pureBackchannels.contains(normalized)
+    }
+
+    public static func isPanelHandoffOrLogistics(_ normalized: String, hasTechnicalKeyword: Bool) -> Bool {
+        if hasTechnicalKeyword { return false }
+        return panelHandoffAndLogisticsCues.contains { normalized.contains($0) }
     }
 
     public static func hasTechnicalKeyword(_ normalized: String) -> Bool {
