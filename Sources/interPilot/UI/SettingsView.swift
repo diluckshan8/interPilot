@@ -309,6 +309,7 @@ public struct SettingsView: View {
                 hotkeyCell("⌘⇧K", "Clear Session")
                 hotkeyCell("⌘⇧[ ]", "Opacity")
                 hotkeyCell("⌘⇧Arrows", "Nudge Panel")
+                hotkeyCell("⌘⌥↑ ↓", "Scroll Answers")
             }
         }
     }

@@ -70,6 +70,7 @@ flowchart LR
 | `⌘⇧D` | Expand the top answer with a deeper pass |
 | `⌘⇧[` / `⌘⇧]` | Lower or raise overlay opacity (`20%` to `100%`) |
 | `⌘⇧Arrows` | Nudge overlay position without stealing focus |
+| `⌘⌥↑` / `⌘⌥↓` | Scroll the answer feed up or down without stealing focus (works in click-through mode; `Fn+⌘⌥↑/↓` pages faster) |
 | `⌘⇧M` | Toggle click-through mode (`ignoresMouseEvents`) |
 | `⌘⇧K` | Clear rolling memory and start a new session |
 

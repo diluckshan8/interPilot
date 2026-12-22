@@ -17,6 +17,12 @@ public enum GlobalHotkeyAction: UInt32, Sendable {
     case expandTopAnswer = 13          // ⌘⇧D
     case capturePresetScreen = 14      // ⌘⇧S
     case selectScreenPresetRegion = 15 // ⌘⇧P
+    case scrollUp = 16                 // ⌘⌥↑
+    case scrollDown = 17               // ⌘⌥↓
+    case scrollPageUp = 18             // ⌘⌥PageUp (Fn+⌘⌥↑)
+    case scrollPageDown = 19           // ⌘⌥PageDown (Fn+⌘⌥↓)
+    case scrollPageUpShift = 20        // ⌘⇧PageUp (Fn+⌘⇧↑)
+    case scrollPageDownShift = 21      // ⌘⇧PageDown (Fn+⌘⇧↓)
 }
 
 @MainActor
@@ -74,26 +80,33 @@ public final class GlobalHotkeyManager {
         )
         guard status == noErr else { return }
 
-        let mods = UInt32(cmdKey | shiftKey)
-        let bindings: [(GlobalHotkeyAction, Int)] = [
-            (.toggleStealth, kVK_ANSI_H),
-            (.toggleListening, kVK_ANSI_L),
-            (.forceAnswer, kVK_Return),
-            (.forceAnswerKeypad, kVK_ANSI_KeypadEnter),
-            (.opacityDown, kVK_ANSI_LeftBracket),
-            (.opacityUp, kVK_ANSI_RightBracket),
-            (.nudgeLeft, kVK_LeftArrow),
-            (.nudgeRight, kVK_RightArrow),
-            (.nudgeUp, kVK_UpArrow),
-            (.nudgeDown, kVK_DownArrow),
-            (.toggleClickThrough, kVK_ANSI_M),
-            (.clearMemory, kVK_ANSI_K),
-            (.expandTopAnswer, kVK_ANSI_D),
-            (.capturePresetScreen, kVK_ANSI_S),
-            (.selectScreenPresetRegion, kVK_ANSI_P)
+        let cmdShift = UInt32(cmdKey | shiftKey)
+        let cmdOpt = UInt32(cmdKey | optionKey)
+        let bindings: [(GlobalHotkeyAction, Int, UInt32)] = [
+            (.toggleStealth, kVK_ANSI_H, cmdShift),
+            (.toggleListening, kVK_ANSI_L, cmdShift),
+            (.forceAnswer, kVK_Return, cmdShift),
+            (.forceAnswerKeypad, kVK_ANSI_KeypadEnter, cmdShift),
+            (.opacityDown, kVK_ANSI_LeftBracket, cmdShift),
+            (.opacityUp, kVK_ANSI_RightBracket, cmdShift),
+            (.nudgeLeft, kVK_LeftArrow, cmdShift),
+            (.nudgeRight, kVK_RightArrow, cmdShift),
+            (.nudgeUp, kVK_UpArrow, cmdShift),
+            (.nudgeDown, kVK_DownArrow, cmdShift),
+            (.toggleClickThrough, kVK_ANSI_M, cmdShift),
+            (.clearMemory, kVK_ANSI_K, cmdShift),
+            (.expandTopAnswer, kVK_ANSI_D, cmdShift),
+            (.capturePresetScreen, kVK_ANSI_S, cmdShift),
+            (.selectScreenPresetRegion, kVK_ANSI_P, cmdShift),
+            (.scrollUp, kVK_UpArrow, cmdOpt),
+            (.scrollDown, kVK_DownArrow, cmdOpt),
+            (.scrollPageUp, kVK_PageUp, cmdOpt),
+            (.scrollPageDown, kVK_PageDown, cmdOpt),
+            (.scrollPageUpShift, kVK_PageUp, cmdShift),
+            (.scrollPageDownShift, kVK_PageDown, cmdShift)
         ]
 
-        for (action, keyCode) in bindings {
+        for (action, keyCode, mods) in bindings {
             var ref: EventHotKeyRef?
             let hotKeyID = EventHotKeyID(signature: Self.signature, id: action.rawValue)
             let regStatus = RegisterEventHotKey(

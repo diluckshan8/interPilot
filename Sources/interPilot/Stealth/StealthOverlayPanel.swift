@@ -53,4 +53,59 @@ public final class StealthOverlayPanel: NSPanel {
         let y = visible.maxY - frame.height - 24
         setFrameOrigin(NSPoint(x: x, y: y))
     }
+
+    /// Scrolls the primary content `NSScrollView` (the main Answer Feed on Live, or main Settings/Voice scroll view)
+    /// without stealing focus or requiring click-through mode to be disabled.
+    /// Positive `deltaY` scrolls downward; negative `deltaY` scrolls upward.
+    @discardableResult
+    public func scrollPrimaryContent(deltaY: CGFloat) -> Bool {
+        guard let contentView, let scrollView = findPrimaryScrollView(in: contentView),
+              let docView = scrollView.documentView else {
+            return false
+        }
+        docView.layoutSubtreeIfNeeded()
+        let clipView = scrollView.contentView
+        let visible = clipView.documentVisibleRect
+        let maxOffset = max(0, docView.bounds.height - visible.height)
+        let targetY: CGFloat
+        if docView.isFlipped {
+            targetY = min(max(visible.origin.y + deltaY, 0), maxOffset)
+        } else {
+            targetY = min(max(visible.origin.y - deltaY, 0), maxOffset)
+        }
+        clipView.scroll(to: NSPoint(x: visible.origin.x, y: targetY))
+        scrollView.reflectScrolledClipView(clipView)
+        return true
+    }
+
+    public func scrollPrimaryContentToTop() {
+        guard let contentView, let scrollView = findPrimaryScrollView(in: contentView),
+              let docView = scrollView.documentView else {
+            return
+        }
+        docView.layoutSubtreeIfNeeded()
+        let clipView = scrollView.contentView
+        let visible = clipView.documentVisibleRect
+        let maxOffset = max(0, docView.bounds.height - visible.height)
+        let topY: CGFloat = docView.isFlipped ? 0 : maxOffset
+        clipView.scroll(to: NSPoint(x: visible.origin.x, y: topY))
+        scrollView.reflectScrolledClipView(clipView)
+    }
+
+    private func findPrimaryScrollView(in root: NSView) -> NSScrollView? {
+        var candidates: [NSScrollView] = []
+        func collect(_ view: NSView) {
+            guard !view.isHidden else { return }
+            if let sv = view as? NSScrollView {
+                candidates.append(sv)
+            }
+            for sub in view.subviews {
+                collect(sub)
+            }
+        }
+        collect(root)
+        let tall = candidates.filter { $0.frame.height > 120 }
+        let pool = tall.isEmpty ? candidates : tall
+        return pool.max(by: { $0.frame.height < $1.frame.height })
+    }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import InterPilotCore
 import SwiftUI
 
@@ -20,6 +21,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var coordinator = InterviewSessionCoordinator(settings: settings)
     private var overlayPanel: StealthOverlayPanel?
     private let regionSelector = ScreenRegionSelectorController()
+    private var cancellables = Set<AnyCancellable>()
+    private var lastTopCardID: UUID?
     private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -78,6 +81,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         WindowStealthGuard.shared.harden(panel)
         panel.orderFrontRegardless()
         overlayPanel = panel
+
+        coordinator.$answers
+            .receive(on: RunLoop.main)
+            .sink { [weak self] answers in
+                guard let self else { return }
+                let newTopID = answers.first?.id
+                if newTopID != self.lastTopCardID {
+                    self.lastTopCardID = newTopID
+                    if newTopID != nil {
+                        self.overlayPanel?.scrollPrimaryContentToTop()
+                    }
+                }
+            }
+            .store(in: &cancellables)
     }
 
     /// Installs a standard Edit/App menu (invisible in `.accessory` / `LSUIElement` mode)
@@ -150,6 +167,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.triggerPresetScreenCapture()
             case .selectScreenPresetRegion:
                 self.startRegionPresetSelection()
+            case .scrollUp:
+                if !self.coordinator.isStealthHidden {
+                    self.overlayPanel?.scrollPrimaryContent(deltaY: -140)
+                }
+            case .scrollDown:
+                if !self.coordinator.isStealthHidden {
+                    self.overlayPanel?.scrollPrimaryContent(deltaY: 140)
+                }
+            case .scrollPageUp, .scrollPageUpShift:
+                if !self.coordinator.isStealthHidden {
+                    self.overlayPanel?.scrollPrimaryContent(deltaY: -300)
+                }
+            case .scrollPageDown, .scrollPageDownShift:
+                if !self.coordinator.isStealthHidden {
+                    self.overlayPanel?.scrollPrimaryContent(deltaY: 300)
+                }
             }
         }
     }

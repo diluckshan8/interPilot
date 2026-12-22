@@ -329,6 +329,7 @@ public struct OverlayRootView: View {
             Text("⌘⇧L Listen")
             Text("⌘⇧S Screen")
             Text("⌘⇧↵ Force")
+            Text("⌘⌥↑↓ Scroll")
             Text("✕ Quit")
             Spacer()
             Text(coordinator.activeAudioBackend)
