@@ -35,8 +35,8 @@ public enum AccentTranscriptNormalizer {
     ]
 
     private static let cacheContextWords: Set<String> = [
-        "redis", "reddish", "invalidation", "invalidate", "miss", "hit", "ttl", "eviction", "lru",
-        "distributed", "memory", "layer", "stampede", "aside", "write-through", "read-through", "memcached"
+        "redis", "reddish", "cache", "cached", "invalidation", "invalidate", "miss", "hit", "ttl", "eviction", "lru",
+        "distributed", "memory", "layer", "stampede", "aside", "write-through", "read-through", "memcached", "stale"
     ]
 
     private static let redisContextWords: Set<String> = [
@@ -80,6 +80,7 @@ public enum AccentTranscriptNormalizer {
         }
         if !contextTokens.isDisjoint(with: cacheContextWords) {
             text = replaceRegex(text, pattern: #"\bcash\b"#, template: "cache")
+            text = replaceRegex(text, pattern: #"\bcatching\b"#, template: "caching")
         }
         if !contextTokens.isDisjoint(with: redisContextWords) {
             text = replaceRegex(text, pattern: #"\breddish\b"#, template: "Redis")

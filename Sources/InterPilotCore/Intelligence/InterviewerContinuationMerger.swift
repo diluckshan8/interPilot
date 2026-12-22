@@ -9,14 +9,15 @@ public enum ContinuationDecision: Sendable, Equatable {
 /// shortly after asking an initial question (before the candidate starts answering), merging them
 /// into one complete prompt so the assistant reloads and answers the entire set together.
 public enum InterviewerContinuationMerger {
-    public static let maxContinuationGapSeconds: TimeInterval = 12.0
+    public static let maxContinuationGapSeconds: TimeInterval = 18.0
     public static let maxMergedParts: Int = 5
 
-    private static let topicSwitchPrefixes: [String] = [
-        "next question", "moving on", "let's move on", "lets move on",
-        "let's switch gears", "lets switch gears", "switching gears",
-        "different topic", "changing topics", "another question",
-        "new question", "second question", "third question"
+    private static let contextualResolutionCues: [String] = [
+        "this issue", "that issue", "this problem", "that problem",
+        "this bottleneck", "the bottleneck", "this scenario",
+        "fix this", "resolve this", "solve this", "optimize this", "optimise this",
+        "handle this", "prevent this", "debug this", "troubleshoot this",
+        "fix it", "resolve it", "optimize it", "optimise it", "solve it"
     ]
 
     private static let standaloneNewQuestionPrefixes: [String] = [
@@ -62,7 +63,7 @@ public enum InterviewerContinuationMerger {
         }
 
         let lower = trimmed.lowercased()
-        if topicSwitchPrefixes.contains(where: { lower.hasPrefix($0) || normalized.hasPrefix(QuestionDetector.normalize($0)) }) {
+        if TopicRelevanceFilter.detectTopicTransition(trimmed).isTransition {
             return .handleAsStandaloneUtterance
         }
 
@@ -103,6 +104,7 @@ public enum InterviewerContinuationMerger {
             return .handleAsStandaloneUtterance
         }
 
+        let hasContextualResolution = isSameInterviewer && contextualResolutionCues.contains { lower.contains($0) }
         let isConstraintScale = hasDigit && !looksLikeStandaloneNewQuestion
         let isSameTopicModifier = (sharesSubject || hasBackRef) && (hasLeadingMarker || hasInlineMarker)
 
@@ -115,7 +117,7 @@ public enum InterviewerContinuationMerger {
             }
         }
 
-        if hasLeadingMarker || hasInlineMarker || isConstraintScale || isSameTopicModifier {
+        if hasLeadingMarker || hasInlineMarker || isConstraintScale || isSameTopicModifier || hasContextualResolution {
             var updated = existingParts
             updated.append(trimmed)
             let combined = joinParts(updated)

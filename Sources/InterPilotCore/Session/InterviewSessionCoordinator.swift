@@ -144,6 +144,10 @@ public final class InterviewSessionCoordinator: ObservableObject {
     private let maxPendingChunks = 4
     private let maxSpeechHoldSeconds: TimeInterval = 8.0
 
+    // Multi-sentence gap buffer: connects setup sentences spoken before a pause to the final question clause.
+    private var recentSetupSentences: [(text: String, timestamp: Date, interviewerIndex: Int?)] = []
+    private let maxSetupSentenceAgeSeconds: TimeInterval = 22.0
+
     @Published public var isListening = false
     @Published public var isStealthHidden = false
     @Published public var isClickThrough = false
@@ -241,6 +245,7 @@ public final class InterviewSessionCoordinator: ObservableObject {
         }
 
         recentSystemTranscripts.removeAll { now.timeIntervalSince($0.timestamp) > 6.0 }
+        recentSetupSentences.removeAll { now.timeIntervalSince($0.timestamp) > maxSetupSentenceAgeSeconds }
         let beforeScreenAnswered = answeredScreenQuestions.count
         answeredScreenQuestions.removeAll { now.timeIntervalSince($0.timestamp) > maxAgeSeconds }
         if answeredScreenQuestions.count != beforeScreenAnswered {
@@ -420,6 +425,7 @@ public final class InterviewSessionCoordinator: ObservableObject {
         lastInterviewerSegmentAt = .distantPast
         lastInterviewerRawText = ""
         recentSystemTranscripts.removeAll(keepingCapacity: false)
+        recentSetupSentences.removeAll(keepingCapacity: false)
         answeredScreenQuestions.removeAll(keepingCapacity: false)
         pendingAnsweredQuestionsByCard.removeAll(keepingCapacity: false)
         latestSimilarityScore = nil
@@ -680,6 +686,29 @@ public final class InterviewSessionCoordinator: ObservableObject {
         pendingInterviewerIndex = nil
         partialInterviewerIndex = nil
         pendingHoldStartedAt = .distantPast
+        recentSetupSentences.removeAll(keepingCapacity: false)
+    }
+
+    private func handleTopicTransitionReset() {
+        activeGenerationTask?.cancel()
+        activeGenerationTask = nil
+        pendingInterviewerFlushTask?.cancel()
+        pendingInterviewerFlushTask = nil
+        pendingInterviewerChunks.removeAll(keepingCapacity: false)
+        pendingInterviewerSimilarity = nil
+        pendingInterviewerIndex = nil
+        partialInterviewerIndex = nil
+        pendingHoldStartedAt = .distantPast
+        recentSetupSentences.removeAll(keepingCapacity: false)
+        latestInterviewerTranscript = nil
+        lastInterviewerRawText = ""
+        lastInterviewerSegmentAt = .distantPast
+        hasCandidateAnsweredSinceTopCard = false
+        partialTranscript = nil
+        memory.clear()
+        questionDetector.clear()
+        answers.removeAll { $0.screenCaptureBadge == nil }
+        Task { await self.llamaServer.clearSessionKVCache() }
     }
 
     private func enqueueSpeechSegment(_ event: SpeechSegmentEvent) {
@@ -745,6 +774,19 @@ public final class InterviewSessionCoordinator: ObservableObject {
         if role == .candidate {
             // Candidate began speaking -> commit any waiting interviewer turn immediately before recording candidate speech
             flushPendingInterviewerChunksNow()
+            if !recentSetupSentences.isEmpty {
+                let setupJoined = InterviewerContinuationMerger.joinParts(recentSetupSentences.map(\.text))
+                let setupIdx = recentSetupSentences.last?.interviewerIndex
+                recentSetupSentences.removeAll(keepingCapacity: false)
+                if !setupJoined.isEmpty {
+                    memory.append(
+                        role: .interviewer,
+                        text: setupJoined,
+                        interviewerIndex: setupIdx,
+                        systemPromptTokens: PromptBuilder.systemPromptTokenEstimate
+                    )
+                }
+            }
             handleFinalTranscript(
                 role: .candidate,
                 text: trimmed,
@@ -767,18 +809,30 @@ public final class InterviewSessionCoordinator: ObservableObject {
             flushPendingInterviewerChunksNow()
         }
 
-        let lower = trimmed.lowercased()
-        let normalized = QuestionDetector.normalize(trimmed)
-        let isTopicSwitch = Self.explicitTopicSwitchPrefixes.contains { prefix in
-            lower.hasPrefix(prefix) || normalized.hasPrefix(QuestionDetector.normalize(prefix))
+        let transition = TopicRelevanceFilter.detectTopicTransition(trimmed)
+        let workingTrimmed: String
+        if transition.isTransition {
+            handleTopicTransitionReset()
+            if transition.remainderQuestion.isEmpty {
+                let entry = TranscriptEntry(
+                    role: .interviewer,
+                    text: trimmed,
+                    similarityScore: similarityScore,
+                    triggeredAnswer: false,
+                    interviewerIndex: interviewerIndex ?? latestInterviewerIndex
+                )
+                transcriptEntries.append(entry)
+                if transcriptEntries.count > 60 {
+                    transcriptEntries.removeFirst(transcriptEntries.count - 60)
+                }
+                return
+            }
+            workingTrimmed = transition.remainderQuestion
+        } else {
+            workingTrimmed = trimmed
         }
-        if isTopicSwitch && !pendingInterviewerChunks.isEmpty {
-            pendingInterviewerFlushTask?.cancel()
-            pendingInterviewerFlushTask = nil
-            pendingInterviewerChunks.removeAll(keepingCapacity: false)
-            pendingInterviewerSimilarity = nil
-            pendingInterviewerIndex = nil
-        }
+
+        let normalized = QuestionDetector.normalize(workingTrimmed)
 
         // Ignore duplicate stutter inside active hold buffer
         if let last = pendingInterviewerChunks.last,
@@ -790,7 +844,7 @@ public final class InterviewSessionCoordinator: ObservableObject {
         if pendingInterviewerChunks.isEmpty {
             pendingHoldStartedAt = Date()
         }
-        pendingInterviewerChunks.append(trimmed)
+        pendingInterviewerChunks.append(workingTrimmed)
         pendingInterviewerSimilarity = similarityScore
         pendingInterviewerIndex = interviewerIndex ?? pendingInterviewerIndex
         partialInterviewerIndex = pendingInterviewerIndex
@@ -863,7 +917,7 @@ public final class InterviewSessionCoordinator: ObservableObject {
         )
     }
 
-    private func processSpeechSegment(_ event: SpeechSegmentEvent) async {
+    func processSpeechSegment(_ event: SpeechSegmentEvent) async {
         // 1. Speaker embedding extraction for candidate voiceprint filtering and multi-interviewer panel clustering
         var extractedEmbedding: [Float]?
         var similarity: Float?
@@ -1040,31 +1094,61 @@ public final class InterviewSessionCoordinator: ObservableObject {
             return
         }
 
-        // Interviewer utterance: check if this adds facts/constraints onto an unanswered active question
+        // Interviewer utterance: prune expired/different-speaker setup sentences and detect topic transitions
+        let now = Date()
         let effectiveInterviewerIndex = interviewerIndex ?? latestInterviewerIndex
+        recentSetupSentences.removeAll { item in
+            now.timeIntervalSince(item.timestamp) > maxSetupSentenceAgeSeconds
+                || (effectiveInterviewerIndex != nil && item.interviewerIndex != nil && item.interviewerIndex != effectiveInterviewerIndex)
+        }
+
+        let transition = TopicRelevanceFilter.detectTopicTransition(text)
+        let workingText: String
+        if transition.isTransition {
+            handleTopicTransitionReset()
+            if transition.remainderQuestion.isEmpty {
+                let entry = TranscriptEntry(
+                    role: .interviewer,
+                    text: text,
+                    similarityScore: similarityScore,
+                    triggeredAnswer: false,
+                    interviewerIndex: effectiveInterviewerIndex
+                )
+                transcriptEntries.append(entry)
+                if transcriptEntries.count > 60 {
+                    transcriptEntries.removeFirst(transcriptEntries.count - 60)
+                }
+                return
+            }
+            workingText = transition.remainderQuestion
+        } else {
+            workingText = text
+        }
+
         lastCommittedInterviewerIndex = effectiveInterviewerIndex
-        let gapSinceLastInterviewer = Date().timeIntervalSince(lastInterviewerSegmentAt)
-        lastInterviewerSegmentAt = Date()
-        lastInterviewerRawText = text
+        let gapSinceLastInterviewer = now.timeIntervalSince(lastInterviewerSegmentAt)
+        lastInterviewerSegmentAt = now
+        lastInterviewerRawText = workingText
 
         if !forceTrigger,
            let topCard = answers.first,
            topCard.screenCaptureBadge == nil {
             let isSameInterviewer = (topCard.interviewerIndex == nil || effectiveInterviewerIndex == nil || topCard.interviewerIndex == effectiveInterviewerIndex)
             if case .mergeIntoActiveCard(let combinedQuestion, let updatedParts, let addedCount) = InterviewerContinuationMerger.evaluate(
-                newUtterance: text,
+                newUtterance: workingText,
                 existingParts: topCard.questionParts,
                 timeSinceLastInterviewerPart: gapSinceLastInterviewer,
                 hasCandidateAnsweredSinceTopCard: hasCandidateAnsweredSinceTopCard,
                 isSameInterviewer: isSameInterviewer
             ) {
+                recentSetupSentences.removeAll(keepingCapacity: false)
                 latestInterviewerTranscript = combinedQuestion
                 memory.correctLatestInterviewerTurn(
                     with: combinedQuestion,
                     interviewerIndex: topCard.interviewerIndex ?? effectiveInterviewerIndex,
                     systemPromptTokens: PromptBuilder.systemPromptTokenEstimate
                 )
-                questionDetector.recordTriggered(text: text)
+                questionDetector.recordTriggered(text: workingText)
                 questionDetector.recordTriggered(text: combinedQuestion)
 
                 let cardID = answers[0].id
@@ -1089,7 +1173,7 @@ public final class InterviewSessionCoordinator: ObservableObject {
 
                 let entry = TranscriptEntry(
                     role: .interviewer,
-                    text: "+ Added: \(text)",
+                    text: "+ Added: \(workingText)",
                     similarityScore: similarityScore,
                     triggeredAnswer: true,
                     interviewerIndex: effectiveInterviewerIndex
@@ -1102,28 +1186,97 @@ public final class InterviewSessionCoordinator: ObservableObject {
             }
         }
 
-        memory.append(
-            role: role,
-            text: text,
-            similarityScore: similarityScore,
-            interviewerIndex: effectiveInterviewerIndex,
-            systemPromptTokens: PromptBuilder.systemPromptTokenEstimate
-        )
-
-        var triggered = false
-        latestInterviewerTranscript = text
-        let eval = questionDetector.evaluate(text: text, forceTrigger: forceTrigger)
+        let eval = questionDetector.evaluate(text: workingText, forceTrigger: forceTrigger)
         if eval.shouldTrigger {
-            triggered = true
+            let workingNorm = QuestionDetector.normalize(workingText)
+            let keptSetup = recentSetupSentences.filter {
+                QuestionDetector.normalizedSimilarity(QuestionDetector.normalize($0.text), workingNorm) <= 0.85
+            }
+            let allParts = keptSetup.map(\.text) + [workingText]
+            let connectedQuestion = InterviewerContinuationMerger.joinParts(allParts)
+            recentSetupSentences.removeAll(keepingCapacity: false)
+            partialTranscript = nil
+            questionDetector.recordTriggered(text: connectedQuestion)
+
+            // Determine whether this is a brand-new unrelated topic vs follow-up or concurrent panelist
+            let snapshotBeforeAppend = memory.snapshot()
+            let relevantPrior = TopicRelevanceFilter.selectRelevantContext(
+                for: connectedQuestion,
+                historyTurns: snapshotBeforeAppend.turns,
+                earlierTopicsSummary: snapshotBeforeAppend.summary
+            )
+            let isConcurrentDifferentPanelist: Bool = {
+                guard let topCard = answers.first,
+                      topCard.screenCaptureBadge == nil,
+                      !hasCandidateAnsweredSinceTopCard,
+                      let topIdx = topCard.interviewerIndex,
+                      let curIdx = effectiveInterviewerIndex else {
+                    return false
+                }
+                return topIdx != curIdx
+            }()
+            if relevantPrior.turns.isEmpty && relevantPrior.summary.isEmpty && !isConcurrentDifferentPanelist {
+                answers.removeAll { $0.screenCaptureBadge == nil }
+            }
+
+            memory.append(
+                role: role,
+                text: connectedQuestion,
+                similarityScore: similarityScore,
+                interviewerIndex: effectiveInterviewerIndex,
+                systemPromptTokens: PromptBuilder.systemPromptTokenEstimate
+            )
+            latestInterviewerTranscript = connectedQuestion
             hasCandidateAnsweredSinceTopCard = false
-            triggerAnswerGeneration(for: text, interviewerIndex: effectiveInterviewerIndex)
+            triggerAnswerGeneration(
+                for: connectedQuestion,
+                questionParts: allParts,
+                interviewerIndex: effectiveInterviewerIndex
+            )
+
+            let entry = TranscriptEntry(
+                role: role,
+                text: workingText,
+                similarityScore: similarityScore,
+                triggeredAnswer: true,
+                interviewerIndex: effectiveInterviewerIndex
+            )
+            transcriptEntries.append(entry)
+            if transcriptEntries.count > 60 {
+                transcriptEntries.removeFirst(transcriptEntries.count - 60)
+            }
+            return
+        }
+
+        // Non-triggering utterance: hold substantive setup sentences briefly across pauses to connect with the upcoming question
+        let workingNorm = QuestionDetector.normalize(workingText)
+        let workingWordCount = workingNorm.split(separator: " ").count
+        let isNarrative: Bool = {
+            if case .candidateAnswerNarrative = InterviewerRoleVerifier.analyze(workingText) { return true }
+            return false
+        }()
+        let isHandoff = QuestionDetector.isPanelHandoffOrLogistics(
+            workingNorm,
+            hasTechnicalKeyword: QuestionDetector.hasTechnicalKeyword(workingNorm)
+        )
+        let isBackchannel = QuestionDetector.isPureBackchannel(workingNorm)
+
+        if workingWordCount >= 4 && !isBackchannel && !isHandoff && !isNarrative {
+            recentSetupSentences.append((text: workingText, timestamp: now, interviewerIndex: effectiveInterviewerIndex))
+            if recentSetupSentences.count > 3 {
+                recentSetupSentences.removeFirst(recentSetupSentences.count - 3)
+            }
+            let joinedSetup = InterviewerContinuationMerger.joinParts(recentSetupSentences.map(\.text))
+            latestInterviewerTranscript = joinedSetup
+            partialInterviewerIndex = effectiveInterviewerIndex
+            partialTranscript = (role: .interviewer, text: joinedSetup + " …")
         }
 
         let entry = TranscriptEntry(
             role: role,
-            text: text,
+            text: workingText,
             similarityScore: similarityScore,
-            triggeredAnswer: triggered,
+            triggeredAnswer: false,
             interviewerIndex: effectiveInterviewerIndex
         )
         transcriptEntries.append(entry)
@@ -1173,8 +1326,16 @@ public final class InterviewSessionCoordinator: ObservableObject {
         }
     }
 
-    private func triggerAnswerGeneration(for question: String, interviewerIndex: Int? = nil) {
-        let card = AnswerCardModel(question: question, interviewerIndex: interviewerIndex)
+    private func triggerAnswerGeneration(
+        for question: String,
+        questionParts: [String]? = nil,
+        interviewerIndex: Int? = nil
+    ) {
+        let card = AnswerCardModel(
+            question: question,
+            questionParts: questionParts,
+            interviewerIndex: interviewerIndex
+        )
         answers.insert(card, at: 0) // Reverse-chronological: newest pinned at top
         if answers.count > 25 {
             answers.removeLast(answers.count - 25)

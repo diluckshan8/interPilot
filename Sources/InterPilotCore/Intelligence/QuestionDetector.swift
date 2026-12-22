@@ -27,20 +27,29 @@ public final class QuestionDetector: @unchecked Sendable {
         "should we", "should you", "if you"
     ]
 
-    private static let interviewActionCues: [String] = [
-        "explain", "describe", "walk me through", "tell me about",
-        "design", "architect", "implement", "write", "build",
-        "compare", "contrast", "optimize", "optimise", "debug", "refactor",
-        "difference between", "trade-off", "tradeoff", "trade off",
-        "pros and cons", "suppose", "imagine", "let's say",
-        "what happens", "how would you", "how do you", "why would you",
-        "give an example", "talk about", "elaborate", "clarify",
-        "handle", "scale", "prevent", "avoid", "mitigate",
-        // Regional English interview cues (Indian, British, European, American)
-        "kindly explain", "kindly brief", "do one thing", "what is your understanding",
-        "have a go", "rundown", "your take on", "under the bonnet", "under the hood",
-        "double click on", "dive deeper into", "can you specify", "could you specify",
-        "gotchas", "footguns", "blast radius", "happy path", "ballpark"
+    private static let leadingImperativeVerbs: [String] = [
+        "explain", "describe", "design", "architect", "implement", "write", "build",
+        "compare", "contrast", "define", "elaborate", "clarify", "optimize", "optimise",
+        "debug", "refactor", "differentiate"
+    ]
+
+    private static let leadingImperativeModifiers: Set<String> = [
+        "please", "kindly", "now", "so", "okay", "ok", "alright", "next"
+    ]
+
+    private static let inlineInterviewPromptPhrases: [String] = [
+        "walk me through", "walk us through", "tell me about", "tell us about",
+        "talk about", "difference between", "differences between",
+        "trade-off", "tradeoff", "trade off", "pros and cons",
+        "what happens", "how would you", "how do you", "how will you",
+        "how can you", "how did you", "how can we", "how should we",
+        "why would you", "why do we", "what would you", "what will you",
+        "what steps", "give an example", "give us a rundown", "rundown",
+        "kindly explain", "kindly brief", "do one thing",
+        "what is your understanding", "have a go", "your take on",
+        "under the bonnet", "under the hood", "double click on", "dive deeper into",
+        "can you specify", "could you specify", "can you explain", "could you explain",
+        "can you tell", "could you tell", " vs ", " versus "
     ]
 
     private static let technicalKeywords: Set<String> = [
@@ -156,12 +165,27 @@ public final class QuestionDetector: @unchecked Sendable {
         if Self.isPanelHandoffOrLogistics(normalized, hasTechnicalKeyword: !matchedKeywords.isEmpty) {
             return .ignore(reason: "Panel handoff or call logistics")
         }
+        let transition = TopicRelevanceFilter.detectTopicTransition(trimmed)
+        if transition.isTransition && transition.remainderQuestion.isEmpty {
+            return .ignore(reason: "Topic transition phrase")
+        }
         let startsWithInterrogative = Self.interrogativePrefixes.contains { prefix in
             normalized.hasPrefix(prefix + " ") || normalized == prefix
         }
-        let containsActionCue = Self.interviewActionCues.contains { cue in
-            normalized.contains(cue) || lowerTrimmed.contains(cue)
+        let startsWithImperative: Bool = {
+            guard let first = words.first else { return false }
+            if Self.leadingImperativeVerbs.contains(first) { return true }
+            if Self.leadingImperativeModifiers.contains(first), words.count >= 2 {
+                return Self.leadingImperativeVerbs.contains(words[1])
+            }
+            return false
+        }()
+        let paddedNormalized = " " + normalized + " "
+        let paddedLower = " " + lowerTrimmed + " "
+        let containsInlinePrompt = Self.inlineInterviewPromptPhrases.contains { cue in
+            paddedNormalized.contains(cue) || paddedLower.contains(cue)
         }
+        let containsActionCue = startsWithImperative || containsInlinePrompt
 
         if hasQuestionMark && (words.count >= 2 || !matchedKeywords.isEmpty) {
             recentTriggers.append((normalized: normalized, timestamp: now))
@@ -176,11 +200,6 @@ public final class QuestionDetector: @unchecked Sendable {
         if startsWithInterrogative && words.count >= 4 {
             recentTriggers.append((normalized: normalized, timestamp: now))
             return .trigger(confidence: matchedKeywords.isEmpty ? 0.70 : 0.90, reason: "Interrogative phrase")
-        }
-
-        if matchedKeywords.count >= 2 && words.count >= 4 {
-            recentTriggers.append((normalized: normalized, timestamp: now))
-            return .trigger(confidence: 0.68, reason: "Dense technical prompt (\(matchedKeywords.count) terms)")
         }
 
         return .ignore(reason: "Did not match question or technical prompt heuristics")

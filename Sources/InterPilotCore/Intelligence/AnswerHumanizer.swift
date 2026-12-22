@@ -40,7 +40,19 @@ public enum AnswerHumanizer {
         (#"\bpaves the way for\b"#, "enables"),
         (#"\bof paramount importance\b"#, "critical"),
         (#"\ba wide range of\b"#, "many"),
-        (#"\bseamlessly\s+"#, "")
+        (#"\bseamlessly\s+"#, ""),
+        (#"\byou should\b"#, "I would"),
+        (#"\byou can\b"#, "I can"),
+        (#"\byou could\b"#, "I could"),
+        (#"\byou would\b"#, "I would"),
+        (#"\byou need to\b"#, "I will"),
+        (#"\byou have to\b"#, "I will"),
+        (#"\byou must\b"#, "I will"),
+        (#"\bwe will\b"#, "I will"),
+        (#"\bwe would\b"#, "I would"),
+        (#"\bwe can\b"#, "I can"),
+        (#"\bwe could\b"#, "I could"),
+        (#"\bwe should\b"#, "I would")
     ]
 
     public static func humanize(_ markdown: String, isFinal: Bool = true) -> String {
@@ -309,6 +321,7 @@ public enum AnswerHumanizer {
 
     private static func matchCase(of original: String, for replacement: String) -> String {
         guard !replacement.isEmpty, let first = original.first else { return replacement }
+        if replacement.hasPrefix("I ") || replacement == "I" { return replacement }
         if first.isUppercase {
             return replacement.prefix(1).uppercased() + replacement.dropFirst()
         }

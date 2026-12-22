@@ -12,11 +12,19 @@ public enum UtteranceLinguisticProfile: Sendable, Equatable {
 public enum InterviewerRoleVerifier {
     private static let candidateAnswerMarkers: [String] = [
         "in my project", "in my current", "in my previous", "in our project",
-        "in our system", "in our application", "i have worked", "i worked on",
+        "in our system we", "in our application we", "i have worked", "i worked on",
         "i have used", "we have used", "we are using", "i implemented",
         "we implemented", "i have around", "years of experience",
         "yeah so basically", "so basically in", "thank you for asking",
-        "first i will", "the main difference is that"
+        "first i will", "first i would", "i will check", "i would check",
+        "i will use", "i would use", "i usually ", "i generally ",
+        "i configured ", "we configured ", "we solved ",
+        "we can use ", "we can configure ", "the main difference is"
+    ]
+
+    private static let interviewerSecondPersonMarkers: [String] = [
+        "how do you", "how will you", "how would you", "what will you",
+        "what would you", "can you", "could you", "suppose you", "imagine you"
     ]
 
     private static let strongInterviewerPrompts: [String] = [
@@ -50,8 +58,10 @@ public enum InterviewerRoleVerifier {
         let wordCount = normalized.split(separator: " ").count
         let endsWithClarification = trailingClarificationMarkers.contains { lower.hasSuffix($0) || lower.contains("just to clarify") }
 
-        // 1. First-person candidate experience/solution monologue (unless it's a trailing clarification check)
-        if !endsWithClarification, candidateAnswerMarkers.contains(where: { lower.contains($0) }) {
+        // 1. First-person candidate experience/solution monologue (unless it's a clarification or direct interviewer question)
+        let hasInterviewerQuestionCue = trimmed.contains("?")
+            || interviewerSecondPersonMarkers.contains(where: { lower.contains($0) })
+        if !endsWithClarification, !hasInterviewerQuestionCue, candidateAnswerMarkers.contains(where: { lower.contains($0) }) {
             return .candidateAnswerNarrative(reason: "First-person candidate answer framing")
         }
 

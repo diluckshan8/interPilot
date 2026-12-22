@@ -30,8 +30,123 @@ public enum TopicRelevanceFilter {
         "trade", "offs", "example", "issue", "problem", "handle", "handling", "ensure",
         "avoid", "prevent", "optimize", "optimise", "improve", "manage", "build", "create",
         "write", "implement", "best", "practice", "practices", "way", "ways", "feature",
-        "features", "concept", "internal", "internally", "property", "properties"
+        "features", "concept", "internal", "internally", "property", "properties",
+        "fail", "fails", "failing", "failure", "failures", "error", "errors",
+        "issue", "issues", "step", "steps", "fix", "fixing", "solve", "solving",
+        "resolve", "debug", "troubleshoot", "happen", "happens", "load", "traffic",
+        "peak", "user", "users", "deploy", "deployment", "release", "recent",
+        "recently", "multiple", "once"
     ]
+
+    private static let leadingAcknowledgments: [String] = [
+        "good answer", "all right", "got it", "makes sense", "thank you",
+        "okay", "ok", "great", "good", "alright", "right", "yeah", "yes",
+        "perfect", "nice", "cool", "understood", "thanks", "fine", "sure"
+    ]
+
+    private static let topicTransitionPhrases: [String] = [
+        "let's move ahead", "lets move ahead", "moving ahead", "move ahead",
+        "let's move on", "lets move on", "moving on", "move on",
+        "let's move forward", "lets move forward", "moving forward",
+        "let's move to", "lets move to", "moving to the next",
+        "next question", "next scenario", "another question", "another scenario",
+        "new question", "second question", "third question",
+        "let's switch gears", "lets switch gears", "switching gears",
+        "let's switch to", "lets switch to",
+        "different topic", "changing topics", "new topic",
+        "now coming to", "coming to the next", "let's jump to", "lets jump to"
+    ]
+
+    private static let explicitCrossTurnMarkers: [String] = [
+        "earlier", "previous", "previously", "above", "you mentioned",
+        "you said", "your answer", "former", "latter"
+    ]
+
+    /// Detects explicit topic transitions (such as "Okay great, let's move ahead" or "Next question:")
+    /// both at the start of an utterance and after sentence punctuation, returning any trailing new question text.
+    public static func detectTopicTransition(_ text: String) -> (isTransition: Bool, remainderQuestion: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return (false, "") }
+
+        func stripLeadingAcknowledgments(_ input: String) -> String {
+            var current = input.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",.;:-")))
+            var stripped = true
+            while stripped && !current.isEmpty {
+                stripped = false
+                let lower = current.lowercased()
+                for ack in leadingAcknowledgments {
+                    if lower == ack {
+                        return ""
+                    }
+                    if lower.hasPrefix(ack) {
+                        let afterIdx = current.index(current.startIndex, offsetBy: ack.count)
+                        let nextChar = current[afterIdx]
+                        if nextChar == " " || nextChar == "," || nextChar == "." || nextChar == "!" || nextChar == ";" || nextChar == ":" {
+                            current = String(current[afterIdx...]).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",.;:!-")))
+                            stripped = true
+                            break
+                        }
+                    }
+                }
+            }
+            return current
+        }
+
+        func cleanRemainder(_ raw: String, matchedPhrase: String) -> String {
+            var rem = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",.;:!-")))
+            guard !rem.isEmpty else { return "" }
+            // Strip short "to <label>." lead-in when a full sentence follows (e.g., "Let's move on to caching. How do you...")
+            let remLower = rem.lowercased()
+            if remLower.hasPrefix("to ") || matchedPhrase.hasSuffix("to") {
+                if let sepIdx = rem.firstIndex(where: { $0 == "." || $0 == "?" || $0 == ":" || $0 == ";" }) {
+                    let prefixWords = rem[..<sepIdx].split(separator: " ").count
+                    let after = String(rem[rem.index(after: sepIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if prefixWords <= 5 && !after.isEmpty {
+                        rem = after
+                    }
+                } else if rem.split(separator: " ").count <= 4 && !rem.contains("?") {
+                    return ""
+                }
+            }
+            return rem
+        }
+
+        let afterAck = stripLeadingAcknowledgments(trimmed)
+        let afterAckLower = afterAck.lowercased()
+        for phrase in topicTransitionPhrases {
+            if afterAckLower.hasPrefix(phrase) {
+                let afterIdx = afterAck.index(afterAck.startIndex, offsetBy: phrase.count)
+                if afterIdx == afterAck.endIndex || !afterAck[afterIdx].isLetter {
+                    let rem = cleanRemainder(String(afterAck[afterIdx...]), matchedPhrase: phrase)
+                    return (true, rem)
+                }
+            }
+        }
+
+        // Check inline transition boundaries after sentence punctuation (e.g. "Good answer. Let's move ahead. How do you...")
+        let segments = trimmed.components(separatedBy: CharacterSet(charactersIn: ".!;"))
+        if segments.count >= 2 {
+            for (i, seg) in segments.enumerated() {
+                let segClean = stripLeadingAcknowledgments(seg)
+                let segLower = segClean.lowercased()
+                for phrase in topicTransitionPhrases {
+                    if segLower.hasPrefix(phrase) {
+                        let afterIdx = segClean.index(segClean.startIndex, offsetBy: phrase.count)
+                        if afterIdx == segClean.endIndex || !segClean[afterIdx].isLetter {
+                            let sameSegRem = String(segClean[afterIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                            let tailParts = ([sameSegRem] + segments.dropFirst(i + 1))
+                                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                .filter { !$0.isEmpty }
+                            let combinedRem = cleanRemainder(tailParts.joined(separator: ". "), matchedPhrase: phrase)
+                            return (true, combinedRem)
+                        }
+                    }
+                }
+            }
+        }
+
+        return (false, trimmed)
+    }
 
     private static let anaphoricPronouns: Set<String> = [
         "it", "its", "that", "this", "those", "these", "they", "them", "their", "there",
@@ -51,7 +166,7 @@ public enum TopicRelevanceFilter {
         guard !words.isEmpty else { return false }
 
         if words.count <= 5 {
-            return true
+            return extractSpecificSubjectTokens(question).isEmpty
         }
 
         let lower = question.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -80,6 +195,39 @@ public enum TopicRelevanceFilter {
         return tokens
     }
 
+    private static let nonNounAfterDemonstrative: Set<String> = [
+        "it", "we", "you", "they", "he", "she", "i", "there", "here",
+        "the", "a", "an", "is", "are", "was", "were", "be", "been",
+        "can", "could", "will", "would", "should", "may", "might",
+        "do", "does", "did", "have", "has", "had", "not", "only", "also"
+    ]
+
+    /// Detects true demonstrative noun-phrase back-references (e.g. "that map", "that rebalance", "this approach")
+    /// while ignoring intra-question relative clauses like "make sure that it runs only once".
+    private static func demonstrativeNounTargets(_ question: String) -> [String] {
+        let words = QuestionDetector.normalize(question).split(separator: " ").map(String.init)
+        guard words.count >= 2 else { return [] }
+        let determiners: Set<String> = ["that", "this", "those", "these"]
+        var targets: [String] = []
+        for i in 0..<(words.count - 1) where determiners.contains(words[i]) {
+            let next = words[i + 1]
+            if next.count >= 3 && !nonNounAfterDemonstrative.contains(next) && !stopwords.contains(next) {
+                targets.append(next)
+            }
+        }
+        return targets
+    }
+
+    private static func matchesDemonstrativeNoun(_ target: String, inTurnText turnText: String) -> Bool {
+        let turnWords = QuestionDetector.normalize(turnText).split(separator: " ").map(String.init)
+        return turnWords.contains { w in
+            if w == target { return true }
+            if target.count >= 3 && w.hasSuffix(target) { return true } // e.g. "map" -> "hashmap"
+            let sharedPrefix = min(5, min(target.count, w.count))
+            return sharedPrefix >= 5 && target.prefix(sharedPrefix) == w.prefix(sharedPrefix) // e.g. "rebalance" -> "rebalancing"
+        }
+    }
+
     public static func selectRelevantContext(
         for question: String,
         historyTurns: [ConversationTurn],
@@ -87,6 +235,7 @@ public enum TopicRelevanceFilter {
     ) -> (turns: [ConversationTurn], summary: String) {
         let hasBackRef = hasBackReference(question)
         let subjectTokens = extractSpecificSubjectTokens(question)
+        let demoTargets = demonstrativeNounTargets(question)
 
         let summaryLines = earlierTopicsSummary
             .components(separatedBy: .newlines)
@@ -100,12 +249,24 @@ public enum TopicRelevanceFilter {
         }
 
         let matchingHistoryIndices: [Int] = historyTurns.enumerated().compactMap { idx, turn in
-            guard !subjectTokens.isEmpty else { return nil }
-            let turnTokens = extractSpecificSubjectTokens(turn.text)
-            return turnTokens.isDisjoint(with: subjectTokens) ? nil : idx
+            if !subjectTokens.isEmpty {
+                let turnTokens = extractSpecificSubjectTokens(turn.text)
+                if !turnTokens.isDisjoint(with: subjectTokens) {
+                    return idx
+                }
+            }
+            if !demoTargets.isEmpty && demoTargets.contains(where: { matchesDemonstrativeNoun($0, inTurnText: turn.text) }) {
+                return idx
+            }
+            return nil
         }
 
-        // Completely new, standalone topic with zero back-reference and zero subject overlap -> pure isolated prompt
+        // Completely new, standalone topic with zero subject overlap and no explicit cross-turn reference -> pure isolated prompt
+        let lower = question.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let hasExplicitCrossTurn = explicitCrossTurnMarkers.contains { lower.contains($0) }
+        if !subjectTokens.isEmpty && matchingHistoryIndices.isEmpty && matchingSummaryLines.isEmpty && !hasExplicitCrossTurn {
+            return ([], "")
+        }
         if !hasBackRef && matchingHistoryIndices.isEmpty && matchingSummaryLines.isEmpty {
             return ([], "")
         }
