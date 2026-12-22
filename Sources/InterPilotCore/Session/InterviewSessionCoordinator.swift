@@ -114,6 +114,19 @@ public final class InterviewSessionCoordinator: ObservableObject {
     private var pendingAnsweredQuestionsByCard: [UUID: [String]] = [:]
     private var backgroundPruneTask: Task<Void, Never>?
 
+    // Coalescing priority STT queue: final segments drain first; partials occupy 1 overwriteable slot.
+    private var finalSegmentQueue: [SpeechSegmentEvent] = []
+    private var latestPartialEvent: SpeechSegmentEvent?
+    private var sttConsumerTask: Task<Void, Never>?
+
+    // Question-completion hold buffer: keeps unfinished interviewer utterances pending until speech completes.
+    private var pendingInterviewerChunks: [String] = []
+    private var pendingInterviewerSimilarity: Float?
+    private var pendingInterviewerFlushTask: Task<Void, Never>?
+    private var pendingHoldStartedAt: Date = .distantPast
+    private let maxPendingChunks = 4
+    private let maxSpeechHoldSeconds: TimeInterval = 8.0
+
     @Published public var isListening = false
     @Published public var isStealthHidden = false
     @Published public var isClickThrough = false
@@ -320,7 +333,9 @@ public final class InterviewSessionCoordinator: ObservableObject {
                 }
             }
             pipeline.onSpeechSegment = { [weak self] event in
-                Task { await self?.processSpeechSegment(event) }
+                Task { @MainActor in
+                    self?.enqueueSpeechSegment(event)
+                }
             }
             try await pipeline.start()
             audioPipeline = pipeline
@@ -337,6 +352,7 @@ public final class InterviewSessionCoordinator: ObservableObject {
     public func stopListening() async {
         guard isListening else { return }
         isListening = false
+        clearSTTSchedulerAndPendingTurn()
         if let pipeline = audioPipeline {
             await pipeline.stop()
         }
@@ -362,6 +378,7 @@ public final class InterviewSessionCoordinator: ObservableObject {
     public func clearMemory(isAppQuitting: Bool = false) {
         activeGenerationTask?.cancel()
         activeGenerationTask = nil
+        clearSTTSchedulerAndPendingTurn()
         memory.clear()
         questionDetector.clear()
         answers.removeAll(keepingCapacity: false)
@@ -393,6 +410,26 @@ public final class InterviewSessionCoordinator: ObservableObject {
     }
 
     public func forceAnswerLatestInterviewer() {
+        // Flush any held incomplete interviewer chunks immediately with zero delay
+        if !pendingInterviewerChunks.isEmpty {
+            pendingInterviewerFlushTask?.cancel()
+            pendingInterviewerFlushTask = nil
+            let combined = InterviewerContinuationMerger.joinParts(pendingInterviewerChunks)
+            let sim = pendingInterviewerSimilarity
+            pendingInterviewerChunks.removeAll(keepingCapacity: false)
+            pendingInterviewerSimilarity = nil
+            partialTranscript = nil
+            if !combined.isEmpty {
+                handleFinalTranscript(
+                    role: .interviewer,
+                    text: combined,
+                    similarityScore: sim,
+                    forceTrigger: true
+                )
+                return
+            }
+        }
+
         if let text = latestInterviewerTranscript ?? memory.latestTurn(for: .interviewer)?.text,
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             _ = questionDetector.evaluate(text: text, forceTrigger: true)
@@ -592,6 +629,178 @@ public final class InterviewSessionCoordinator: ObservableObject {
 
     // MARK: - Core Speech Routing Pipeline
 
+    private func clearSTTSchedulerAndPendingTurn() {
+        sttConsumerTask?.cancel()
+        sttConsumerTask = nil
+        finalSegmentQueue.removeAll(keepingCapacity: false)
+        latestPartialEvent = nil
+        pendingInterviewerFlushTask?.cancel()
+        pendingInterviewerFlushTask = nil
+        pendingInterviewerChunks.removeAll(keepingCapacity: false)
+        pendingInterviewerSimilarity = nil
+        pendingHoldStartedAt = .distantPast
+    }
+
+    private func enqueueSpeechSegment(_ event: SpeechSegmentEvent) {
+        // Early pre-ONNX / pre-Whisper open-speaker bleed drop so echoes never stall real interviewer speech
+        if event.source == .microphone,
+           !settings.enableHardwareVoiceProcessing,
+           (audioPipeline?.hasRecentSystemAudioActivity ?? false),
+           !event.hadDirectMicDominance {
+            return
+        }
+
+        if event.isPartial {
+            // Never let partials build up ahead of final segments: keep only 1 latest overwriteable slot
+            latestPartialEvent = event
+        } else {
+            if latestPartialEvent?.source == event.source {
+                latestPartialEvent = nil
+            }
+            finalSegmentQueue.append(event)
+            if finalSegmentQueue.count > 4 {
+                finalSegmentQueue.removeFirst(finalSegmentQueue.count - 4)
+            }
+        }
+
+        guard sttConsumerTask == nil else { return }
+        sttConsumerTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.sttConsumerTask = nil }
+            while !Task.isCancelled {
+                let nextEvent: SpeechSegmentEvent
+                if !self.finalSegmentQueue.isEmpty {
+                    nextEvent = self.finalSegmentQueue.removeFirst()
+                } else if let partial = self.latestPartialEvent {
+                    self.latestPartialEvent = nil
+                    nextEvent = partial
+                } else {
+                    break
+                }
+                await self.processSpeechSegment(nextEvent)
+            }
+        }
+    }
+
+    private static let explicitTopicSwitchPrefixes: [String] = [
+        "next question", "moving on", "let's move on", "lets move on",
+        "let's switch gears", "lets switch gears", "switching gears",
+        "different topic", "changing topics", "another question",
+        "new question", "second question", "third question"
+    ]
+
+    /// Holds unfinished interviewer speech chunks briefly until the utterance looks complete
+    /// and live system speech stops, then commits the combined question to `handleFinalTranscript`.
+    public func ingestLiveSpeechTranscript(
+        role: SpeakerRole,
+        text: String,
+        similarityScore: Float?,
+        settleCompleteDelaySeconds: TimeInterval = 0.22
+    ) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        if role == .candidate {
+            // Candidate began speaking -> commit any waiting interviewer turn immediately before recording candidate speech
+            flushPendingInterviewerChunksNow()
+            handleFinalTranscript(
+                role: .candidate,
+                text: trimmed,
+                similarityScore: similarityScore,
+                forceTrigger: false
+            )
+            return
+        }
+
+        let lower = trimmed.lowercased()
+        let normalized = QuestionDetector.normalize(trimmed)
+        let isTopicSwitch = Self.explicitTopicSwitchPrefixes.contains { prefix in
+            lower.hasPrefix(prefix) || normalized.hasPrefix(QuestionDetector.normalize(prefix))
+        }
+        if isTopicSwitch && !pendingInterviewerChunks.isEmpty {
+            pendingInterviewerFlushTask?.cancel()
+            pendingInterviewerFlushTask = nil
+            pendingInterviewerChunks.removeAll(keepingCapacity: false)
+            pendingInterviewerSimilarity = nil
+        }
+
+        // Ignore duplicate stutter inside active hold buffer
+        if let last = pendingInterviewerChunks.last,
+           QuestionDetector.normalizedSimilarity(normalized, QuestionDetector.normalize(last)) > 0.85 {
+            schedulePendingInterviewerFlush(baseDelay: settleCompleteDelaySeconds)
+            return
+        }
+
+        if pendingInterviewerChunks.isEmpty {
+            pendingHoldStartedAt = Date()
+        }
+        pendingInterviewerChunks.append(trimmed)
+        pendingInterviewerSimilarity = similarityScore
+
+        let combined = InterviewerContinuationMerger.joinParts(pendingInterviewerChunks)
+        partialTranscript = (role: .interviewer, text: combined + " …")
+
+        let reachedMaxChunks = pendingInterviewerChunks.count >= maxPendingChunks
+        let holdSeconds: TimeInterval
+        if reachedMaxChunks {
+            holdSeconds = 0.05
+        } else {
+            switch UtteranceCompletenessEvaluator.evaluate(combined) {
+            case .complete:
+                holdSeconds = settleCompleteDelaySeconds
+            case .incomplete(_, let recommended):
+                holdSeconds = recommended
+            }
+        }
+        schedulePendingInterviewerFlush(baseDelay: holdSeconds)
+    }
+
+    private func schedulePendingInterviewerFlush(baseDelay: TimeInterval) {
+        pendingInterviewerFlushTask?.cancel()
+        let delayNs = UInt64(max(0, baseDelay) * 1_000_000_000)
+
+        pendingInterviewerFlushTask = Task { @MainActor [weak self] in
+            if delayNs > 0 {
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
+            guard let self, !Task.isCancelled else { return }
+
+            // Wait while the interviewer is still actively speaking (bounded by maxSpeechHoldSeconds)
+            while self.audioPipeline?.isInterviewerCurrentlySpeaking == true,
+                  Date().timeIntervalSince(self.pendingHoldStartedAt) < self.maxSpeechHoldSeconds {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                guard !Task.isCancelled else { return }
+                if self.audioPipeline?.isInterviewerCurrentlySpeaking == false {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    guard !Task.isCancelled else { return }
+                }
+            }
+
+            self.flushPendingInterviewerChunksNow()
+        }
+    }
+
+    private func flushPendingInterviewerChunksNow() {
+        pendingInterviewerFlushTask?.cancel()
+        pendingInterviewerFlushTask = nil
+        guard !pendingInterviewerChunks.isEmpty else { return }
+
+        let combined = InterviewerContinuationMerger.joinParts(pendingInterviewerChunks)
+        let sim = pendingInterviewerSimilarity
+        pendingInterviewerChunks.removeAll(keepingCapacity: false)
+        pendingInterviewerSimilarity = nil
+        pendingHoldStartedAt = .distantPast
+        partialTranscript = nil
+
+        guard !combined.isEmpty else { return }
+        handleFinalTranscript(
+            role: .interviewer,
+            text: combined,
+            similarityScore: sim,
+            forceTrigger: false
+        )
+    }
+
     private func processSpeechSegment(_ event: SpeechSegmentEvent) async {
         // 1. Speaker verification via voiceprint cosine similarity
         var similarity: Float?
@@ -617,12 +826,15 @@ public final class InterviewSessionCoordinator: ObservableObject {
             return
         }
 
-        // 2. Transcribe via preloaded Whisper with active domain context hint for multi-accent accuracy
-        let contextHint = latestInterviewerTranscript ?? memory.earlierTopicsSummary
+        // 2. Transcribe via preloaded Whisper.
+        // Only hint from the current in-progress interviewer turn so unrelated earlier questions never bias decoding.
+        let contextHint: String? = (event.source == .systemAudio && !pendingInterviewerChunks.isEmpty)
+            ? InterviewerContinuationMerger.joinParts(pendingInterviewerChunks)
+            : nil
         guard let text = try? await whisper.transcribe(
             samples16k: event.samples16k,
             isPartial: event.isPartial,
-            contextHint: contextHint.isEmpty ? nil : contextHint
+            contextHint: contextHint
         ),
               !text.isEmpty else {
             return
@@ -682,11 +894,10 @@ public final class InterviewSessionCoordinator: ObservableObject {
         }
 
         partialTranscript = nil
-        handleFinalTranscript(
+        ingestLiveSpeechTranscript(
             role: decision.role,
             text: text,
-            similarityScore: similarity,
-            forceTrigger: false
+            similarityScore: similarity
         )
     }
 

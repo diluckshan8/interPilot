@@ -151,18 +151,10 @@ public actor WhisperTranscriber {
         params.suppress_nst = true
         params.no_timestamps = true
 
-        if isPartial {
-            params.temperature = 0.0
-            params.temperature_inc = 0.0
-            params.greedy.best_of = 1
-        } else {
-            // Fast greedy pass for clear speech; automatic confidence-guided retry on heavy accents
-            params.temperature = 0.0
-            params.temperature_inc = 0.2
-            params.logprob_thold = -0.85
-            params.entropy_thold = 2.4
-            params.greedy.best_of = 2
-        }
+        // Single fast Metal greedy pass for both partial and final segments so long sessions never fall behind.
+        params.temperature = 0.0
+        params.temperature_inc = 0.0
+        params.greedy.best_of = 1
 
         // Keep both "en" and prompt C-string pointers alive across whisper_full!
         let status: Int32 = "en".withCString { langPtr in

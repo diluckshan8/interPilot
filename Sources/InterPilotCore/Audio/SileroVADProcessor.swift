@@ -29,6 +29,12 @@ public final class SileroVADProcessor: @unchecked Sendable {
     public private(set) var speechThreshold: Float
     public private(set) var silenceDurationSeconds: Float
 
+    public var isCurrentlySpeaking: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isCurrentlyInSpeech
+    }
+
     public init(
         modelURL: URL? = ModelPaths.resolveSileroVADModel(),
         speechThreshold: Float = 0.35,
@@ -133,10 +139,16 @@ public final class SileroVADProcessor: @unchecked Sendable {
             pendingSamples.removeFirst(offset)
         }
 
-        // Emit partial preview roughly every 1.1s while interviewer/candidate is actively speaking (>1.2s)
+        // Emit a compact trailing partial preview roughly every 1.6s (capped to 4.5s) while actively speaking.
+        // Completed segments still retain the full utterance audio untouched.
         if completed.isEmpty && isCurrentlyInSpeech && inProgressSamples.count >= 19_200 {
-            if now.timeIntervalSince(lastPartialEmitDate) >= 1.1 {
-                partial = inProgressSamples
+            if now.timeIntervalSince(lastPartialEmitDate) >= 1.6 {
+                let maxPartialSamples = 16_000 * 9 / 2 // 4.5s trailing window
+                if inProgressSamples.count > maxPartialSamples {
+                    partial = Array(inProgressSamples.suffix(maxPartialSamples))
+                } else {
+                    partial = inProgressSamples
+                }
                 lastPartialEmitDate = now
             }
         }

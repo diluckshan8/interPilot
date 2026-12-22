@@ -4,12 +4,20 @@ public struct SpeechSegmentEvent: Sendable {
     public let source: AudioStreamSource
     public let samples16k: [Float]
     public let isPartial: Bool
+    public let hadDirectMicDominance: Bool
     public let timestamp: Date
 
-    public init(source: AudioStreamSource, samples16k: [Float], isPartial: Bool, timestamp: Date = Date()) {
+    public init(
+        source: AudioStreamSource,
+        samples16k: [Float],
+        isPartial: Bool,
+        hadDirectMicDominance: Bool = true,
+        timestamp: Date = Date()
+    ) {
         self.source = source
         self.samples16k = samples16k
         self.isPartial = isPartial
+        self.hadDirectMicDominance = hadDirectMicDominance
         self.timestamp = timestamp
     }
 }
@@ -32,7 +40,9 @@ public final class DualAudioPipeline: @unchecked Sendable {
     private var lastMicSpeechTime: Date = .distantPast
     private let micStateLock = NSLock()
     private var lastSystemAudioTime: Date = .distantPast
+    private var lastSystemVoiceFrameTime: Date = .distantPast
     private let sysStateLock = NSLock()
+    private var activeMicSegmentHadDominance = false
 
     public private(set) var activeSystemBackend: String = "Idle"
 
@@ -65,6 +75,13 @@ public final class DualAudioPipeline: @unchecked Sendable {
         return Date().timeIntervalSince(lastSystemAudioTime) < 2.0
     }
 
+    public var isInterviewerCurrentlySpeaking: Bool {
+        sysStateLock.lock()
+        let recentVoiceFrame = Date().timeIntervalSince(lastSystemVoiceFrameTime) < 0.35
+        sysStateLock.unlock()
+        return systemVAD.isCurrentlySpeaking || recentVoiceFrame
+    }
+
     public func reconfigureVAD(speechThreshold: Float, silenceDurationMs: Int) {
         micVADQueue.async { [weak self] in
             try? self?.micVAD.reconfigure(speechThreshold: speechThreshold, silenceDurationMs: silenceDurationMs)
@@ -91,6 +108,7 @@ public final class DualAudioPipeline: @unchecked Sendable {
                 self.levelLock.unlock()
                 // Only treat mic audio as direct candidate speech when system audio is quiet
                 // or the mic energy clearly exceeds open-speaker playback energy (avoids bleed locking hasRecentMicActivity = true).
+                let isMicDominant = level > 0.24 && (sysLevel < 0.12 || micRaw > sysRaw * 1.30)
                 if level > 0.28 && (sysLevel < 0.12 || micRaw > sysRaw * 1.35) {
                     self.micStateLock.lock()
                     self.lastMicSpeechTime = Date()
@@ -98,12 +116,31 @@ public final class DualAudioPipeline: @unchecked Sendable {
                 }
                 self.onMicRawSamples?(samples)
                 self.micVADQueue.async {
+                    if isMicDominant {
+                        self.activeMicSegmentHadDominance = true
+                    }
                     let result = self.micVAD.accept(samples: samples)
                     for seg in result.completedSegments {
-                        self.onSpeechSegment?(SpeechSegmentEvent(source: .microphone, samples16k: seg, isPartial: false))
+                        let dominant = self.activeMicSegmentHadDominance
+                        self.activeMicSegmentHadDominance = false
+                        self.onSpeechSegment?(
+                            SpeechSegmentEvent(
+                                source: .microphone,
+                                samples16k: seg,
+                                isPartial: false,
+                                hadDirectMicDominance: dominant
+                            )
+                        )
                     }
                     if let partial = result.partialSegment {
-                        self.onSpeechSegment?(SpeechSegmentEvent(source: .microphone, samples16k: partial, isPartial: true))
+                        self.onSpeechSegment?(
+                            SpeechSegmentEvent(
+                                source: .microphone,
+                                samples16k: partial,
+                                isPartial: true,
+                                hadDirectMicDominance: self.activeMicSegmentHadDominance
+                            )
+                        )
                     }
                 }
             }
@@ -172,7 +209,10 @@ public final class DualAudioPipeline: @unchecked Sendable {
             onSpeechSegment?(SpeechSegmentEvent(source: .systemAudio, samples16k: seg, isPartial: false))
         }
 
-        micVADQueue.sync { micVAD.reset() }
+        micVADQueue.sync {
+            micVAD.reset()
+            activeMicSegmentHadDominance = false
+        }
         systemVADQueue.sync { systemVAD.reset() }
         activeSystemBackend = "Idle"
         updateLevel(mic: 0, sys: 0)
@@ -186,6 +226,7 @@ public final class DualAudioPipeline: @unchecked Sendable {
     public func resetSessionBuffers() {
         micVADQueue.async { [weak self] in
             self?.micVAD.reset()
+            self?.activeMicSegmentHadDominance = false
         }
         systemVADQueue.async { [weak self] in
             self?.systemVAD.reset()
@@ -195,6 +236,7 @@ public final class DualAudioPipeline: @unchecked Sendable {
         micStateLock.unlock()
         sysStateLock.lock()
         lastSystemAudioTime = .distantPast
+        lastSystemVoiceFrameTime = .distantPast
         sysStateLock.unlock()
     }
 
@@ -204,6 +246,9 @@ public final class DualAudioPipeline: @unchecked Sendable {
         if level > 0.10 {
             sysStateLock.lock()
             lastSystemAudioTime = Date()
+            if level > 0.14 {
+                lastSystemVoiceFrameTime = Date()
+            }
             sysStateLock.unlock()
         }
         systemVADQueue.async { [weak self] in

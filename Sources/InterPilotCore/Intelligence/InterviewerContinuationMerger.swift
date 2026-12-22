@@ -9,7 +9,7 @@ public enum ContinuationDecision: Sendable, Equatable {
 /// shortly after asking an initial question (before the candidate starts answering), merging them
 /// into one complete prompt so the assistant reloads and answers the entire set together.
 public enum InterviewerContinuationMerger {
-    public static let maxContinuationGapSeconds: TimeInterval = 25.0
+    public static let maxContinuationGapSeconds: TimeInterval = 12.0
     public static let maxMergedParts: Int = 5
 
     private static let topicSwitchPrefixes: [String] = [
@@ -19,11 +19,21 @@ public enum InterviewerContinuationMerger {
         "new question", "second question", "third question"
     ]
 
+    private static let standaloneNewQuestionPrefixes: [String] = [
+        "what is ", "what are ", "what does ", "what's ",
+        "how does ", "how do ", "how is ", "how are ",
+        "why is ", "why are ", "why do ", "why does ",
+        "explain ", "describe ", "tell me ", "walk me through ",
+        "difference between ", "differences between ", "compare ",
+        "define ", "can you explain ", "could you explain ",
+        "can you tell me ", "could you tell me "
+    ]
+
     private static let continuationMarkers: [String] = [
         "assume", "assuming", "suppose", "given", "with ", "without ",
         "where ", "when ", "also", "and ", "but ", "plus ",
         "specifically", "especially", "for example", "let's say", "lets say",
-        "consider", "considering", "keep in mind", "note that", "remember",
+        "consider", "considering", "keep in mind", "keep ", "note that", "remember",
         "what if", "if ", "in case", "under ", "using ",
         "at scale", "per second", "per minute", "rps", "qps",
         "multi region", "multi-region", "read heavy", "write heavy"
@@ -71,14 +81,31 @@ public enum InterviewerContinuationMerger {
             return .handleAsStandaloneUtterance
         }
 
-        let hasMarker = continuationMarkers.contains { marker in
-            lower.hasPrefix(marker) || lower.contains(" " + marker)
+        let hasLeadingMarker = continuationMarkers.contains { marker in
+            lower.hasPrefix(marker)
+        }
+        let hasInlineMarker = continuationMarkers.contains { marker in
+            lower.contains(" " + marker)
         }
         let hasDigit = trimmed.rangeOfCharacter(from: .decimalDigits) != nil
-        let hasTech = QuestionDetector.hasTechnicalKeyword(normalized)
-        let isQuestion = QuestionDetector().evaluate(text: trimmed).shouldTrigger
+        let hasBackRef = TopicRelevanceFilter.hasBackReference(trimmed)
+        let existingSubjects = TopicRelevanceFilter.extractSpecificSubjectTokens(existingCombined)
+        let newSubjects = TopicRelevanceFilter.extractSpecificSubjectTokens(trimmed)
+        let sharesSubject = !existingSubjects.isEmpty && !newSubjects.isDisjoint(with: existingSubjects)
 
-        if hasMarker || hasDigit || hasTech || isQuestion {
+        let looksLikeStandaloneNewQuestion = standaloneNewQuestionPrefixes.contains { prefix in
+            lower.hasPrefix(prefix) || normalized.hasPrefix(QuestionDetector.normalize(prefix))
+        }
+
+        // Refuse to merge a standalone new question on an unrelated topic into the previous card.
+        if looksLikeStandaloneNewQuestion && !hasLeadingMarker && !hasBackRef && !sharesSubject {
+            return .handleAsStandaloneUtterance
+        }
+
+        let isConstraintScale = hasDigit && !looksLikeStandaloneNewQuestion
+        let isSameTopicModifier = (sharesSubject || hasBackRef) && (hasLeadingMarker || hasInlineMarker)
+
+        if hasLeadingMarker || hasInlineMarker || isConstraintScale || isSameTopicModifier {
             var updated = existingParts
             updated.append(trimmed)
             let combined = joinParts(updated)
@@ -96,18 +123,29 @@ public enum InterviewerContinuationMerger {
         let cleanedParts = parts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         guard !cleanedParts.isEmpty else { return "" }
 
-        var output: [String] = []
-        output.reserveCapacity(cleanedParts.count)
-
+        var output = ""
         for (index, part) in cleanedParts.enumerated() {
-            var formatted = part.prefix(1).uppercased() + part.dropFirst()
-            if index < cleanedParts.count - 1 {
-                if let last = formatted.last, last != "." && last != "?" && last != "!" {
-                    formatted.append(".")
+            if index == 0 {
+                output = part.prefix(1).uppercased() + part.dropFirst()
+            } else {
+                let prevPart = cleanedParts[index - 1]
+                let prevWasIncomplete: Bool
+                if case .incomplete = UtteranceCompletenessEvaluator.evaluate(prevPart) {
+                    prevWasIncomplete = true
+                } else {
+                    prevWasIncomplete = false
+                }
+                if prevWasIncomplete {
+                    output += " " + part
+                } else {
+                    if let last = output.last, last != "." && last != "?" && last != "!" {
+                        output.append(".")
+                    }
+                    let nextFormatted = part.prefix(1).uppercased() + part.dropFirst()
+                    output += " " + nextFormatted
                 }
             }
-            output.append(formatted)
         }
-        return output.joined(separator: " ")
+        return output
     }
 }

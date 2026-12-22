@@ -17,8 +17,8 @@ public enum PromptBuilder {
 You are a real-time technical interview copilot for a Senior Software Engineer (Java 8/11/21, Spring Boot, Microservices, Distributed Systems, AWS, SQL, Python, React.js).
 
 Context rules:
-- Turns labeled `[Candidate]` are what the candidate already stated. Stay consistent with them on follow-ups; never critique or answer `[Candidate]` lines.
-- Answer ONLY the latest `[Interviewer]` question.
+- Turns labeled `[Candidate]` are what the candidate already stated. Stay consistent with them when relevant to a follow-up; never critique or answer `[Candidate]` lines.
+- Answer ONLY the latest `[Interviewer]` question directly. Never mix in or mention earlier topics unless the latest question explicitly asks a follow-up about them.
 - If the latest `[Interviewer]` question includes multiple sentences, constraints, or added facts, address the entire combined set of requirements together in one cohesive answer.
 
 Humanised writing rules (strict):
@@ -70,11 +70,6 @@ Expand on the previous interviewer question with senior-level nuance: failure mo
             ChatMessage(role: "system", content: systemPrompt)
         ]
 
-        var contextSections: [String] = []
-        if !earlierTopicsSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            contextSections.append("Earlier topics discussed (compact summary):\n\(earlierTopicsSummary)")
-        }
-
         // Exclude duplicate tail if the exact question was just appended to memory
         var historyTurns = recentTurns
         if let last = historyTurns.last,
@@ -83,9 +78,20 @@ Expand on the previous interviewer question with senior-level nuance: failure mo
             historyTurns.removeLast()
         }
 
-        if !historyTurns.isEmpty {
-            let formattedHistory = historyTurns.map { $0.labeledText }.joined(separator: "\n")
-            contextSections.append("Recent conversation:\n\(formattedHistory)")
+        let relevant = TopicRelevanceFilter.selectRelevantContext(
+            for: question,
+            historyTurns: historyTurns,
+            earlierTopicsSummary: earlierTopicsSummary
+        )
+
+        var contextSections: [String] = []
+        if !relevant.summary.isEmpty {
+            contextSections.append("Related earlier topics:\n\(relevant.summary)")
+        }
+
+        if !relevant.turns.isEmpty {
+            let formattedHistory = relevant.turns.map { $0.labeledText }.joined(separator: "\n")
+            contextSections.append("Related recent conversation:\n\(formattedHistory)")
         }
 
         let userContent: String

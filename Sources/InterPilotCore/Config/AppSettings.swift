@@ -99,6 +99,7 @@ public final class AppSettings: ObservableObject {
         static let enableHardwareVoiceProcessing = "enableHardwareVoiceProcessing"
         static let didMigrateToSmallMultiAccentV1 = "didMigrateToSmallMultiAccentV1"
         static let didMigrateVoiceThresholdV2 = "didMigrateVoiceThresholdV2"
+        static let didMigrateVADSilenceV2 = "didMigrateVADSilenceV2"
         static let screenPresetMode = "screenPresetMode"
         static let presetDisplayID = "presetDisplayID"
         static let presetDisplayName = "presetDisplayName"
@@ -255,7 +256,15 @@ public final class AppSettings: ObservableObject {
         } else {
             self.speakerSimilarityThreshold = storedThreshold ?? 0.58
         }
-        self.vadSilenceDurationMs = defaults.object(forKey: Keys.vadSilenceDurationMs) as? Int ?? 600
+        let storedSilence = defaults.object(forKey: Keys.vadSilenceDurationMs) as? Int
+        if defaults == .standard && !defaults.bool(forKey: Keys.didMigrateVADSilenceV2) {
+            let migratedSilence = (storedSilence == nil || storedSilence == 600) ? 780 : storedSilence!
+            self.vadSilenceDurationMs = migratedSilence
+            defaults.set(migratedSilence, forKey: Keys.vadSilenceDurationMs)
+            defaults.set(true, forKey: Keys.didMigrateVADSilenceV2)
+        } else {
+            self.vadSilenceDurationMs = storedSilence ?? 780
+        }
         self.vadSpeechThreshold = defaults.object(forKey: Keys.vadSpeechThreshold) as? Float ?? 0.35
         if defaults == .standard && !defaults.bool(forKey: Keys.didMigrateToSmallMultiAccentV1) {
             self.selectedWhisperModel = .smallMultilingualQ5_1
